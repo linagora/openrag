@@ -30,7 +30,7 @@ def _wait_for_queue(api_client, timeout: float = 10):
 
 
 @pytest.mark.skipif(
-    os.environ.get("INDEXING_BACKEND") == "queue",
+    os.environ.get("INDEXING_BACKEND") != "ray",
     reason="the queue backend keeps task state in Postgres, with no actor to restart",
 )
 def test_cached_job_service_recovers_after_actor_process_restart(api_client):

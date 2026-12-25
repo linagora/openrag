@@ -218,9 +218,9 @@ loader:
   # Reject identical content inside the same partition before indexing.
   content_deduplication_enabled: true
   # ray | postgres. Where the per-file fences live; see FILE_FENCES.
-  file_fences: ray
-  # ray | queue. Which runtime indexes files; see INDEXING_BACKEND.
-  indexing_backend: ray
+  file_fences: postgres
+  # queue | ray. Which runtime indexes files; see INDEXING_BACKEND.
+  indexing_backend: queue
 
   mimetypes:
     text/plain: .txt
@@ -273,14 +273,16 @@ loader:
     jpeg: ImageLoader
     jpg: ImageLoader
     svg: ImageLoader
-    wav: LocalWhisperLoader
-    mp3: LocalWhisperLoader
-    flac: LocalWhisperLoader
-    ogg: LocalWhisperLoader
-    aac: LocalWhisperLoader
-    flv: LocalWhisperLoader
-    wma: LocalWhisperLoader
-    mp4: LocalWhisperLoader
+    # Audio: null is the indexing backend's default, OpenAIAudioLoader (a
+    # speech-to-text endpoint) with queue, LocalWhisperLoader with ray.
+    wav: null
+    mp3: null
+    flac: null
+    ogg: null
+    aac: null
+    flv: null
+    wma: null
+    mp4: null
     md: MarkdownLoader
 
   # Env: PYMUPDF_POOL_SIZE, PYMUPDF_PARSE_MEMORY_LIMIT_MB,

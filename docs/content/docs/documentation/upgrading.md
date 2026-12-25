@@ -278,8 +278,8 @@ SELECT partition_name, file_id FROM files WHERE octet_length(file_id) > 191;
 ```
 
 A copy of a file gets its own original, so deleting either no longer takes the
-other's. It takes as much space as its source's, and with the default
-`FILE_FENCES=ray` neither is deleted with its file:
+other's. It takes as much space as its source's, and with `FILE_FENCES=ray`,
+the default of this release, neither is deleted with its file:
 `scripts/find_orphan_originals.py --delete` removes those no file uses. It is made
 from the source's original when the copy starts. A copy of a file uploaded with
 `SAVE_UPLOADED_FILES=false`, whose upload is deleted once indexed, gets none, and
@@ -649,9 +649,8 @@ serves:
    (`ray.enabled: true`, or `RAY_ADDRESS`), this release's workers outlive its
    API, and one still indexing would write to the rows the downgrade rewrites.
    Then stop everything of this release that writes to the database:
-   - **Docker Compose:** `$DC stop $SVC`, and with the indexing queue's worker
-     (profile `queue`) `$DC --profile queue stop $SVC indexing-worker-cpu`, since it
-     writes to tables the downgrade drops.
+   - **Docker Compose:** `$DC stop $SVC indexing-worker-cpu`, the queue's worker
+     too, since it writes to tables the downgrade drops.
    - **Kubernetes:** the `kubectl scale` and `kubectl wait` of upgrade step 1,
      without its `helm upgrade`.
    - **Ray Serve:** delete the application, as in upgrade step 1.
@@ -757,7 +756,7 @@ serves:
 3. Empty the table, as in upgrade step 2 (PostgreSQL has not restarted this
    time, so its wait returns at once).
 4. Start the previous release: on Docker Compose, first remove this release's
-   queue worker if you ran it, `$DC --profile queue rm -sf indexing-worker-cpu` from
+   queue worker, `$DC rm -sf indexing-worker-cpu` from
    this release's checkout (the previous release's compose file has no such
    service, so its `up` would leave the stopped container behind as an orphan),
    then `$DC up -d` from the previous release's checkout;
@@ -801,79 +800,209 @@ This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
 
+## OpenRAG UNRELEASED: one operation at a time on a file
+
+`FILE_FENCES` now defaults to `postgres`; it was `ray`. A deployment that sets it
+keeps its value. With the new default:
+
+- **Uploaded files are deleted with their file.** The upload kept under
+  `SAVE_UPLOADED_FILES=true` goes when its file is deleted or replaced, when its
+  partition is deleted, and when its indexing fails. It can't be recovered. Until
+  now they all stayed. Those already left behind stay too:
+  `scripts/find_orphan_originals.py` lists them, and deletes them with `--delete`.
+  Run it as well if the API stopped soon after a partition was deleted: the uploads of a
+  partition are deleted in the background, after the answer, and that is not resumed. It
+  skips files younger than 24 hours, so run it a day later, or with `--min-age-hours 1`
+  if no job waits and no copy runs that long.
+- **A restore no longer brings the files back.** A [backup](/openrag/documentation/backup_restore/)
+  holds the catalog and the chunks, not the uploaded files. Until now these stayed when a
+  partition was deleted, so a restored partition found them again. Now search works after
+  the restore, but `/static` answers `404` and nothing is left to index again from: back up
+  `DATA_DIR`, or the bucket, too.
+- **More requests answer `409`.** A metadata update or a copy of a file that is being
+  indexed is refused; it was accepted, and could lose the update. With
+  `INDEXING_BACKEND=ray`, a replace of such a file is refused too, since it could mix two
+  versions of the file; with `queue`, it is accepted and the last one wins, unless it is
+  identical to one not finished yet. A client has to retry once the other operation has ended.
+- **A delete can answer `409`** while the same file is being deleted or updated: at
+  once with `INDEXING_BACKEND=queue`, the default, or after waiting up to 60 s with `ray`.
+- **With `INDEXING_BACKEND=ray`, a restart can hold a file for up to 2 minutes.** When Ray
+  stops in the middle of an indexing task, a metadata update of that file answers `409`
+  until the task's fence expires.
+- **A delete, metadata update or copy can answer `503 FILE_FENCE_UNAVAILABLE`** when
+  PostgreSQL stops answering while it runs. Retry it once PostgreSQL is back.
+
+See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file)
+for every case and its code. To keep the previous behavior for now, set
+`FILE_FENCES=ray` before the upgrade, everywhere the next paragraph says.
+
+Every API replica, the MCP server and the Ray nodes must use the same value. A replica on
+`ray` doesn't take the fences, so the others can't hold back what it does to a file. An
+indexer worker reads the value on its own node: on `postgres` under an API on `ray`, it
+still deletes the original of a replaced file and the upload of a failed one, even if a
+copy is being made from it. The chart gives the Ray pods the same setting as the API, but a
+running pod keeps its old one until it is
+[recreated](#openrag-235-on-kubernetes-recreate-the-ray-pods). On an external cluster, set
+the variable on its nodes and restart them.
+
+With Ray inside the OpenRAG pod or container, the default, the old release stops before the
+new one starts and there is nothing to do. On a shared Ray cluster, a rolling upgrade runs
+both values side by side, even with one replica: stop the clients that upload, replace,
+delete, update or copy files, wait until no indexing task is active
+(`GET /queue/tasks?task_status=active&limit=1` with an admin's token returns no task),
+upgrade every replica, then start them again. Another user sees only their own tasks, and
+without `limit` the list can miss tasks when PostgreSQL can't be read, where with it the
+request answers `503`. Search and chat can go on. Do the same to change `FILE_FENCES` later,
+in either direction.
+
+Ray pods or nodes that weren't replaced keep the value they started with. After this upgrade,
+that only leaves files behind: the upload of a file whose indexing fails, and the original of a
+file that is replaced. From `postgres` back to `ray`, replace them before the clients start
+again: their indexer workers would delete originals under an API that takes no fences.
+
+**Rolling back to 2.3.8** changes the value too, since its default is `ray`, and the workers
+of this release would go on deleting files under an API that takes no fences. Set
+`FILE_FENCES=postgres` on 2.3.8 before the rollback: it accepts it and behaves the same,
+although its documentation calls it not yet meant for production. Otherwise pause the file
+operations as above, and replace the Ray pods or nodes. 2.3.8 has no queue: from
+`INDEXING_BACKEND=queue`, first [go back to `ray`](#going-back-to-ray).
+
 ## OpenRAG UNRELEASED: indexing without Ray
 
-Nothing changes unless you ask for it: `INDEXING_BACKEND` stays `ray`. With
-`INDEXING_BACKEND=queue`, uploads wait in the `jobs` table of PostgreSQL, queue
-workers index them, and neither the API nor the MCP server starts Ray.
+`INDEXING_BACKEND` now defaults to `queue`; it was `ray`. Uploads wait in the `jobs`
+table of PostgreSQL, queue workers index them, and neither the API nor the MCP server
+starts Ray. `ray` still works: to keep it, set `INDEXING_BACKEND=ray` before the upgrade
+(on Kubernetes, `indexing.backend: ray`) and skip the rest of this section.
+
+If you do nothing, the new release stops instead of switching, and names the two ways on:
+
+- **Without an `INDEXING_SECRETS_KEY`**, the API refuses to start and Helm refuses to render.
+- **On Compose, or anywhere else that leaves `INDEXING_BACKEND` unset, with a key**
+  (`gen_env.py` adds it to an existing `.env`), the API, the MCP server and the worker refuse to
+  start on a database that still holds Ray's tasks. Set the variable, to `ray` or `queue`:
+  `loader.indexing_backend` in your own config file doesn't count. Keep it set on `queue` too:
+  only an API on `ray` purges Ray's tasks, 30 days after they finish. A deployment that has
+  indexed nothing for that long before the upgrade is not stopped. Until you set it, Compose
+  keeps restarting `indexing-worker-cpu`, which logs the same message each time.
+- **On Kubernetes**, the chart always sets `INDEXING_BACKEND`, so the check above never stops a
+  pod. `helm upgrade` refuses instead to change the backend while the pods run, one that
+  is still stopping included. It lists the namespace's pods for that: Argo CD and `helm template | kubectl apply` can't, and with the key
+  already in a Secret you manage, they switch. Set `indexing.backend` before upgrading with them. `helm rollback` isn't checked
+  either: across a change of backend, scale the API and the workers to 0 first, as below.
 
 What differs on `queue`:
 
-- **Audio** needs a speech-to-text endpoint. The bundled Whisper runs on Ray, so
-  the API refuses to start until `AUDIOLOADER=OpenAIAudioLoader`.
+- **Audio and video** need a speech-to-text endpoint: the bundled Whisper runs on Ray, so
+  `AUDIOLOADER` now defaults to `OpenAIAudioLoader`, and the API refuses to start with
+  `LocalWhisperLoader`. Set the endpoint up before you switch: one saved in the Admin UI
+  (Model Endpoints), `TRANSCRIBER_BASE_URL`, or on a Compose host with a GPU the bundled
+  one, `TRANSCRIBER_COMPOSE=../../extern/transcriber.yaml`. Without any, uploads of these
+  files are accepted, wait for 24 h and then fail.
 - **A PDF read by Marker or Docling** waits for a worker of its own lane,
   `gpu-marker` or `gpu-docling`, and so does every email when `PDFLOADER` is one of
-  them. Compose has a worker for the `cpu` lane only:
+  them. Compose and the chart have a worker for the `cpu` lane only:
   keep `PDFLOADER=PyMuPDFLoader`, and no preset with another parser, unless you run
-  such a worker yourself (`python -m di.indexing_worker --lane gpu-marker`). The
-  `legal` and `finance` presets created at startup are such presets: they read PDFs with
-  Marker, so change their `parsing_strategy` before using them. A file whose lane has no
-  worker stays `QUEUED`, and `/ready` doesn't report it.
+  such a worker yourself (`python -m di.indexing_worker --lane gpu-marker`), or stay on
+  `ray`. The `legal` and `finance` presets created at startup are such presets: they read
+  PDFs with Marker, so change their `parsing_strategy` before using them. A file whose lane
+  has no worker stays `QUEUED`, and `/ready` doesn't report it.
 - **`extractText`** refuses a PDF whose loader is Marker or Docling with
   `409 PDF_LOADER_NEEDS_RAY`.
 - **A second replace of a file being indexed** is accepted, and the last one wins.
   See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file).
 - **Ray Serve and Ray clusters** don't apply: the API refuses to start with
-  `ENABLE_RAY_SERVE=true` or a `RAY_ADDRESS`.
+  `ENABLE_RAY_SERVE=true` or a `RAY_ADDRESS`. A deployment that uses either stays on `ray`,
+  or removes them.
 - **LLM concurrency** is split between chat and indexing. See
   [LLM concurrency with `INDEXING_BACKEND=queue`](#openrag-unreleased-llm-concurrency-with-indexing_backendqueue).
 
-The Helm chart does not deploy queue workers yet: keep `ray` on Kubernetes.
+The switch is a full restart, not a rolling one: a process on `queue` next to an API still
+on `ray` fails that API's tasks that take over 5 minutes, even while they run, and nothing
+at startup warns of it. A standalone MCP server (`openrag/api/mcp/server.py`), if you run
+one, counts too: stop it before the switch, and start it again with the settings of the API,
+`INDEXING_SECRETS_KEY` included. The same goes for the way back.
 
-To move a Docker Compose deployment to `queue`, from `infra/compose/`:
+### Docker Compose
 
-1. Stop sending files, and wait until no indexing task is active
-   (`GET /queue/tasks?task_status=active`). A task still on Ray when Ray stops is lost: on
-   `queue` it ends `FAILED` a few minutes later, without a callback.
-2. In `.env`, set the four variables. Generate the key once, and give the same one to
-   every process:
+From `infra/compose/`:
+
+1. Stop sending files, and wait until no indexing task is active:
+   `GET /queue/tasks?task_status=active&limit=1`, with an admin's token (another user sees
+   only their own tasks), returns no task. Keep `limit`: without it, the list can miss
+   tasks when PostgreSQL can't be read, where with it the request answers `503`. A task
+   still on Ray when Ray stops is lost: on `queue` it ends `FAILED` a few minutes later,
+   without a callback. Then wait another minute: a task counts as finished just before its
+   callback is sent.
+2. Add the key to `.env`. From the repository root, `python3 scripts/gen_env.py` generates it,
+   with any other variable your file lacks, and changes none of your values. Every process
+   needs the same key.
+3. In the same file, remove `ENABLE_RAY_SERVE`, `RAY_ADDRESS`, `FILE_FENCES=ray` and
+   `AUDIOLOADER=LocalWhisperLoader` if they are there, and set `INDEXING_BACKEND=queue`. If a
+   `config.yaml` of your own has `file_fences: ray`, set `FILE_FENCES=postgres` too.
+4. Start the stack. The worker, `indexing-worker-cpu`, now starts with the API; there is no
+   `queue` profile to add.
 
    ```sh
-   python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+   docker compose up -d                 # GPU deployment
+   docker compose --profile cpu up -d   # CPU deployment
    ```
 
-   ```sh
-   INDEXING_BACKEND=queue
-   FILE_FENCES=postgres
-   INDEXING_SECRETS_KEY=<the key>
-   AUDIOLOADER=OpenAIAudioLoader
-   ```
-
-3. Start the API and the worker. Name both profiles: `--profile queue` alone starts the
-   worker but leaves the API as it was, on `ray`. The worker then fails that API's tasks
-   that take over 5 minutes, even while they run, and nothing at startup warns of it.
-
-   ```sh
-   docker compose --profile "" --profile queue up -d    # GPU deployment
-   docker compose --profile cpu --profile queue up -d   # CPU deployment
-   ```
-
-4. Check that `GET /ready` lists `queue` instead of `ray`, then send a file and follow
+5. Check that `GET /ready` lists `queue` instead of `ray`, then send a file and follow
    its task until `COMPLETED`.
 
-To go back, stop sending files, and wait until no task is active with the worker still
-running: nothing on `ray` runs the jobs left in the queue. Then stop the worker
-(`docker compose --profile queue stop indexing-worker-cpu`), set `INDEXING_BACKEND=ray`
-and `AUDIOLOADER` as before, and run `docker compose up -d` (`docker compose --profile cpu up -d`
-on a CPU deployment). Keep `FILE_FENCES=postgres`
-and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
+### Kubernetes
+
+The chart's `indexing.backend` is `queue` too. A release whose values don't set it renders
+the worker Deployment and no Ray, so an upgrade needs `env.secrets.INDEXING_SECRETS_KEY`, or
+the same key in the Secret you manage yourself, which the chart can't check: without it there,
+the pods refuse to start. With `ray.enabled`, `RAY_ADDRESS` or Ray Serve, set
+`indexing.backend: ray` or remove them; the chart refuses the mix.
+
+To switch, wait until no task is active as above, scale the `openrag` Deployment to 0 and
+wait for its pods to be gone, then run `helm upgrade`. The chart doesn't stop them for you: a
+rolling upgrade would run both backends side by side, so `helm upgrade` refuses while they run.
+Scaling to 0 doesn't stop an API served by Ray Serve, which lives on the Ray cluster: shut its
+application down too, with `serve shutdown` as in
+[the 2.3.8 notes](#openrag-238-oidc-sessions-outside-utc). See
+[Indexing without Ray](/openrag/documentation/kubernetes/#indexing-without-ray).
+
+### Going back to `ray`
+
+Stop sending files, and wait until no task is active with the workers still
+running: nothing on `ray` runs the jobs left in the queue. Then set `INDEXING_BACKEND=ray`
+and `AUDIOLOADER` as before, and run the same `docker compose up -d`: the worker sees `ray` and
+exits. On Kubernetes, scale the API and the workers to 0 and wait for their pods to be gone,
+then set `indexing.backend: ray`.
+Leave `FILE_FENCES` on `postgres`, and keep `INDEXING_SECRETS_KEY`.
+
+If jobs were left in the queue, the API logs an error with their
 count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
-callbacks. See `INDEXING_BACKEND` in `env_vars.md`.
+callbacks. It leaves the jobs whose file is already indexed. On Compose, this worker finishes them
+next to the API on `ray`:
+
+```sh
+docker compose run -d indexing-worker-cpu \
+  uv run --no-dev -m di.indexing_worker --lane cpu
+```
+
+On Kubernetes, a chart on `ray` deploys no worker. Run one inside the `openrag` pod, whose CPU
+and memory it then shares, and stop it with Ctrl-C:
+
+```sh
+kubectl exec -it -n <namespace> deploy/<release fullname>-openrag -- \
+  env FILE_FENCES=postgres AUDIOLOADER=OpenAIAudioLoader \
+  uv run --no-dev --no-sync -m di.indexing_worker --lane cpu
+```
+
+If the pod runs out of memory, the API stops with the worker. If the session drops, the worker
+can stop without finishing its jobs; they go back to the queue about 90 s later, so run the
+command again.
+
+See `INDEXING_BACKEND` in `env_vars.md` for when to stop it.
 
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
 
-This concerns you only if you move a deployment from `INDEXING_BACKEND=ray` to
-`queue`. With `ray`, indexing (contextualization, topic tags) and chat's
+This concerns you unless you keep `INDEXING_BACKEND=ray`. With `ray`, indexing (contextualization, topic tags) and chat's
 map-reduce share `LLM_SEMAPHORE`. With `queue`, `LLM_SEMAPHORE` bounds chat's
 map-reduce only, and indexing has its own budget, `LLM_INDEXING_CONCURRENCY`,
 which is `LLM_SEMAPHORE` when unset. Indexing and the map-reduce together can

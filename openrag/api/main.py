@@ -66,6 +66,7 @@ from api.runtime_ui import get_grafana_url
 from core.config import load_config
 from core.config.indexing_backend import check_indexing_backend, uses_ray
 from core.utils.banner import print_startup_banner
+from core.utils.exceptions import IndexingBackendNotChosenError
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.providers import get_container, set_container
@@ -239,6 +240,11 @@ async def lifespan(app: FastAPI):
             logger.info("Startup: initializing ServiceContainer", timeout=CONTAINER_STARTUP_TIMEOUT)
             await asyncio.wait_for(container.initialize(seed_users=True), timeout=CONTAINER_STARTUP_TIMEOUT)
             logger.info("Startup: ServiceContainer initialized")
+        except IndexingBackendNotChosenError:
+            # Refused like check_indexing_backend's settings: a degraded API
+            # would only hide the setting to fix.
+            await container.shutdown()
+            raise
         except TimeoutError:  # pragma: no cover - defensive boot guard
             logger.exception("ServiceContainer.initialize timed out; serving degraded (503)")
             app.state.container = None

@@ -1,7 +1,8 @@
 """The indexing backend switch (#1599): whether a process starts Ray.
 
-``INDEXING_BACKEND`` (``loader.indexing_backend``) is read once, into the
-settings. Every process that would start or join Ray asks :func:`uses_ray`, so
+``INDEXING_BACKEND`` (or ``loader.indexing_backend`` in the config file) is read
+once, into the settings. Only the variable counts as an operator's choice
+(:func:`queue_by_default`). Every process that would start or join Ray asks :func:`uses_ray`, so
 no caller spells the condition itself, and runs :func:`check_indexing_backend`
 first, so a process whose settings mix the two backends stops at startup with
 the setting to fix instead of failing at the first request. It sees its own
@@ -27,6 +28,16 @@ def uses_ray(settings: Settings) -> bool:
     return settings.loader.indexing_backend == "ray"
 
 
+def queue_by_default(settings: Settings, environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether this process is on the queue without ``INDEXING_BACKEND`` saying so.
+
+    The variable only: the shipped ``conf/config.yaml`` names the default, so
+    its value there doesn't show a choice, and one an operator wrote in their
+    own file can't be told from it.
+    """
+    return not uses_ray(settings) and not environ.get("INDEXING_BACKEND", "").strip()
+
+
 def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.environ) -> None:
     """Refuse a configuration that mixes the two backends, with the settings to fix.
 
@@ -46,19 +57,20 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     if settings.ray.serve.enable:
         raise ConfigError(
             "Ray Serve is on (ENABLE_RAY_SERVE, or ray.serve.enable in the config file) with "
-            "INDEXING_BACKEND=queue: it belongs to the Ray backend. Turn it off to run the queue backend.",
+            "INDEXING_BACKEND=queue, the default: it belongs to the Ray backend. "
+            "Turn it off, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
     if environ.get("RAY_ADDRESS", "").strip():
         raise ConfigError(
-            "RAY_ADDRESS is set with INDEXING_BACKEND=queue, which joins no Ray cluster. "
+            "RAY_ADDRESS is set with INDEXING_BACKEND=queue, the default, which joins no Ray cluster. "
             "Unset RAY_ADDRESS, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
     if settings.loader.file_fences != "postgres":
         raise ConfigError(
             f"FILE_FENCES={settings.loader.file_fences} (or loader.file_fences in the config file) with "
-            "INDEXING_BACKEND=queue: a queue job holds its file's fence in Postgres. "
+            "INDEXING_BACKEND=queue, the default: a queue job holds its file's fence in Postgres. "
             "Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
@@ -71,7 +83,7 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     if local_whisper := local_whisper_formats(settings):
         raise ConfigError(
             f"LocalWhisperLoader is the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
-            "loader.file_loaders in the config file) with INDEXING_BACKEND=queue: it transcribes on Ray. "
+            "loader.file_loaders in the config file) with INDEXING_BACKEND=queue, the default: it transcribes on Ray. "
             "Set AUDIOLOADER=OpenAIAudioLoader with a speech-to-text endpoint, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
@@ -104,5 +116,6 @@ __all__ = [
     "check_indexing_backend",
     "indexing_secrets_keys",
     "local_whisper_formats",
+    "queue_by_default",
     "uses_ray",
 ]

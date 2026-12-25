@@ -52,7 +52,8 @@ def _merge(base: dict, extra: dict) -> dict:
 
 
 def _helm(tmp_path: Path, *values: dict, args: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
-    merged: dict = {}
+    # The queue's pods and the store: test_helm_indexing_workers.py.
+    merged: dict = {"indexing": {"backend": "ray"}}
     for value in values:
         merged = _merge(merged, value)
     values_file = tmp_path / "override.yaml"

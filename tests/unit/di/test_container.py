@@ -31,6 +31,7 @@ from core.ports.topic_tag_repo import TopicTagRepository
 from core.ports.user_repo import UserRepository
 from core.ports.workspace_repo import WorkspaceRepository
 from core.rerankers import reranker_registry
+from core.utils.exceptions import ConfigError
 from core.vlm import vlm_registry
 from di.container import ServiceContainer
 from di.object_stores import create_upload_store
@@ -46,6 +47,10 @@ def _settings(database: str | None = None, collection: str = "vdb_test") -> Sett
         rdb=RDBConfig(password="x", database=database),
         vectordb=VectorDBConfig(collection_name=collection),
     )
+
+
+async def _async_result(value: object) -> object:
+    return value
 
 
 async def _async_call(calls: list, value: object) -> None:
@@ -458,6 +463,49 @@ class TestCatalogStoreWiring:
         await c._queue_sweeper_task
 
         assert [kwargs["abandoned_ray_grace_seconds"] for kwargs in started] == [grace]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("process", ["api", "mcp", "worker"])
+    @pytest.mark.parametrize(
+        ("backend", "chosen", "ray_jobs", "refused"),
+        [
+            ("queue", None, True, True),
+            ("queue", " ", True, True),
+            ("queue", "queue", True, False),
+            ("queue", None, False, False),
+            ("ray", None, True, False),
+        ],
+    )
+    async def test_a_deployment_that_indexed_on_ray_is_not_moved_to_the_queue_unasked(
+        self, monkeypatch, process, backend, chosen, ray_jobs, refused
+    ):
+        """The default changed (#1590), and an INDEXING_SECRETS_KEY gen_env.py added is no choice."""
+        if chosen is None:
+            monkeypatch.delenv("INDEXING_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("INDEXING_BACKEND", chosen)
+        calls: list = []
+        c = self._seeding_container(calls, [], indexing_backend=backend)
+        monkeypatch.setattr(c, "_start_queue_sweeper", lambda: calls.append("sweeper"))
+        c._catalog_store.job_repo.has_ray_jobs = lambda: _async_result(ray_jobs)
+
+        async def start():
+            await (c.initialize_indexing_worker() if process == "worker" else c.initialize(seed_users=process == "api"))
+
+        if refused:
+            errors: list = []
+            sink = logger.add(lambda m: errors.append(m.record), level="ERROR")
+            try:
+                with pytest.raises(ConfigError, match="INDEXING_BACKEND=ray to stay on Ray"):
+                    await start()
+            finally:
+                logger.remove(sink)
+            assert not errors, "whoever stops the process logs the refusal, once"
+            # Nothing ran after the store opened: no sweeper fails the Ray tasks.
+            assert calls == ["initialize"]
+        else:
+            await start()
+            assert c.is_initialized
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1305,16 +1353,18 @@ class TestPhase14ServiceWiring:
 class TestOriginalsCleanerWiring:
     """One cleaner, on the upload store, shared by the services that delete files.
 
-    Built only with ``FILE_FENCES=postgres``, the v2.4.0 default.
+    Built only with ``FILE_FENCES=postgres``, the default.
     """
 
     @staticmethod
-    def _settings(data_dir, file_fences: str = "postgres") -> Settings:
+    def _settings(data_dir, file_fences: str = "postgres", indexing_backend: str = "queue") -> Settings:
         settings = _settings()
         return settings.model_copy(
             update={
                 "paths": settings.paths.model_copy(update={"data_dir": data_dir}),
-                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+                "loader": settings.loader.model_copy(
+                    update={"file_fences": file_fences, "indexing_backend": indexing_backend}
+                ),
             }
         )
 
@@ -1348,21 +1398,20 @@ class TestOriginalsCleanerWiring:
         assert c.partition_service._originals_cleaner is c.originals_cleaner
 
     def test_the_dispatcher_gets_it(self, tmp_path, monkeypatch):
-        c = ServiceContainer(self._settings(tmp_path / "data"))
+        c = ServiceContainer(self._settings(tmp_path / "data", indexing_backend="ray"))
         assert self._dispatcher_kwargs(c, monkeypatch)["originals_cleaner"] is c.originals_cleaner
 
     def test_the_dispatcher_gets_the_partition_repo(self, tmp_path, monkeypatch):
         # A refused copy asks it whether its partition is still there (#1625).
-        c = ServiceContainer(self._settings(tmp_path / "data"))
+        c = ServiceContainer(self._settings(tmp_path / "data", indexing_backend="ray"))
         assert self._dispatcher_kwargs(c, monkeypatch)["partition_repo"] is c.partition_repo
 
     def test_the_cleaner_needs_settings(self):
         with pytest.raises(RuntimeError, match="without a Settings instance"):
             _ = ServiceContainer().originals_cleaner
 
-    def test_ray_fences_the_default_keep_every_original(self, tmp_path, monkeypatch):
-        assert _settings().loader.file_fences == "ray"
-        c = ServiceContainer(self._settings(tmp_path / "data", file_fences="ray"))
+    def test_ray_fences_keep_every_original(self, tmp_path, monkeypatch):
+        c = ServiceContainer(self._settings(tmp_path / "data", file_fences="ray", indexing_backend="ray"))
         assert c.originals_cleaner is None
         assert c.workspace_service._originals_cleaner is None
         assert c.partition_service._originals_cleaner is None

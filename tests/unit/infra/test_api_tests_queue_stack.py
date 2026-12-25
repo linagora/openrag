@@ -1,4 +1,4 @@
-"""The stack of the api-tests-queue-backend job, and its check that nothing runs Ray (#1602)."""
+"""The stack of the api-tests jobs, and its check that nothing runs Ray (#1602)."""
 
 from __future__ import annotations
 
@@ -63,31 +63,44 @@ def test_a_service_that_does_not_run_is_not_a_pass(check):
     assert len(check.problems("indexing-worker-cpu", "", "")) == 2
 
 
-def test_the_worker_gets_the_api_settings_and_starts_only_with_the_queue_profile():
+def test_the_worker_gets_the_api_settings_and_starts_with_it():
     services = yaml.safe_load((API_RUN / "docker-compose.yaml").read_text(encoding="utf-8"))["services"]
     api, worker = services["openrag"], services["indexing-worker-cpu"]
 
-    assert worker["profiles"] == ["queue"]
+    assert "profiles" not in worker
+    # The api-tests-ray-* jobs start it too.
+    assert "--exit-on-ray" in worker["command"]
     assert (worker["image"], worker["environment"]) == (api["image"], api["environment"])
     # Where the API stores the uploads.
     assert "test_data:/app/data" in worker["volumes"]
 
 
-def test_the_job_configures_a_stack_the_queue_backend_accepts(monkeypatch):
+@pytest.mark.parametrize(
+    ("job", "backend", "fences"),
+    [
+        ("api-tests", "queue", "postgres"),
+        ("api-tests-ray-backend", "ray", "postgres"),
+        ("api-tests-ray-fences", "ray", "ray"),
+    ],
+)
+def test_each_job_configures_a_stack_the_api_accepts(monkeypatch, job, backend, fences):
+    """The stack's env as Compose reads it in the job, through the app's loader and its startup check."""
     from core.config import load_config
     from core.config.indexing_backend import check_indexing_backend
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
-    env = jobs["api-tests-queue-backend"]["env"]
-    assert env.pop("COMPOSE_PROFILES") == "queue"
+    job_env = jobs[job].get("env", {})
     api = yaml.safe_load((API_RUN / "docker-compose.yaml").read_text(encoding="utf-8"))["services"]["openrag"]
-    for name, value in env.items():
-        assert any(entry.startswith(f"{name}=${{{name}:-") for entry in api["environment"]), name
-        monkeypatch.setenv(name, value)
-    monkeypatch.delenv("ENABLE_RAY_SERVE", raising=False)
-    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    stack = dict(entry.split("=", 1) for entry in api["environment"])
+    for name in ("INDEXING_BACKEND", "FILE_FENCES"):
+        assert stack[name].startswith(f"${{{name}:-"), name
+        monkeypatch.setenv(name, job_env.get(name) or stack[name].removeprefix(f"${{{name}:-").removesuffix("}"))
+    assert set(job_env) <= {"INDEXING_BACKEND", "FILE_FENCES"}
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", stack["INDEXING_SECRETS_KEY"])
+    for name in ("ENABLE_RAY_SERVE", "RAY_ADDRESS", "AUDIOLOADER"):
+        monkeypatch.delenv(name, raising=False)
 
     settings = load_config(overrides={})
 
-    assert settings.loader.indexing_backend == "queue"
+    assert (settings.loader.indexing_backend, settings.loader.file_fences) == (backend, fences)
     check_indexing_backend(settings)

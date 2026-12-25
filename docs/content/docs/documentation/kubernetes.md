@@ -10,7 +10,7 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
 ## Prerequisites
 
 - A **Kubernetes cluster** with **GPU nodes** available (NVIDIA runtime) and nvidia-gpu-operator installed.
-- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode, for the volumes pods on several nodes mount: with `ray.enabled` or several `openrag` replicas, the venv and model weights, and the uploaded files' volume, which with a bucket only several `openrag` replicas need, until `uploadStore.s3.mountDataVolume: false` ([Uploaded files in a bucket](#uploaded-files-in-a-bucket)). A single `openrag` pod with the embedded Ray (the default) can take `ReadWriteOnce`: see [Volumes](#volumes).
+- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode, for the volumes pods on several nodes mount: with `ray.enabled` or several `openrag` replicas, the venv and model weights, and the uploaded files' volume, which with a bucket only several `openrag` replicas need, until `uploadStore.s3.mountDataVolume: false` ([Uploaded files in a bucket](#uploaded-files-in-a-bucket)). A single `openrag` pod, with the embedded Ray or with one queue worker (the default), can take `ReadWriteOnce`: see [Volumes](#volumes).
 - If using ingress, the ingress-nginx controller needs to be installed on the cluster.
 
 ---
@@ -29,6 +29,7 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
    - Edit the `env.config` and `env.secrets` sections in your `values.yaml`.
    - Secrets (API keys, tokens, Hugging Face credentials, etc.) will be mounted into the cluster as Kubernetes secrets.
    - For managed PostgreSQL, point the `POSTGRES_*` values at the external database and disable database auto-creation.
+   - Set `env.secrets.INDEXING_SECRETS_KEY`, which encrypts the callback tokens of queued uploads: `openssl rand -base64 32 | tr '+/' '-_'` generates one. Since UNRELEASED the install fails without it, unless `indexing.backend` is `ray`. With `env.existingSecret` or an external secrets provider, put it in that Secret: the chart can't check it there, and the pods refuse to start without it.
    - Set `minioCredentials.accessKey` and `minioCredentials.secretKey` for the bundled object store. They are required: the install fails without them, with a published value such as `minioadmin`, with an access key shorter than 3 characters, or with a secret key shorter than 12. The chart stores them in the Secret `openrag-minio-credentials`, which MinIO and Milvus read. To manage that Secret yourself, for example with External Secrets or Vault, create it with the keys `accesskey` and `secretkey` and set `minioCredentials.create: false`. `env.existingSecret` and the secrets providers don't cover it. With an external S3 store (`milvus.externalS3`), leave them unset: the chart writes the external store's keys to that Secret instead. Existing releases: read [Object storage upgrade](/openrag/documentation/minio_silo_upgrade/) first.
 
 3. **Install or upgrade the release from GHCR**:
@@ -125,8 +126,8 @@ in `openrag/services/workers/indexer_pool.py`), and some of those also replace
 the shared `TaskStateManager` actor. 2.2.x runs `v7` and 2.3.x runs `v13`: the
 generations in between only ever existed on `develop`, so an upgrade from 2.2.x
 to 2.3.x moves `v7` to `v13` and replaces the `TaskStateManager`. This matters
-only when OpenRAG pods share a Ray cluster: with `ray.enabled: true`, or with an
-external cluster set through `RAY_ADDRESS`. With `ray.enabled: false` (the
+only with `indexing.backend: ray`, when OpenRAG pods share a Ray cluster: with
+`ray.enabled: true`, or with an external cluster set through `RAY_ADDRESS`. With `ray.enabled: false` (the
 default) each pod runs its own Ray and restarts with it.
 
 The chart's Deployment sets no `strategy`, so Kubernetes rolls it with its default
@@ -221,13 +222,15 @@ logs a warning that the running Ray actors predate the fence.
 Recreate them once, at a time when no indexing is running. With `ray.enabled:
 true`, delete every Ray pod, head included, as in step 4 of the
 [upgrade guide](/openrag/documentation/upgrading/#4-upgrade-the-release). Restart
-an external Ray cluster yourself. With `ray.enabled: false` (the default) Ray runs
+an external Ray cluster yourself. With `ray.enabled: false` Ray runs
 inside the OpenRAG pod, so the pod restart of the upgrade recreates the actors.
 
 ## Sizing indexing
 
-With `ray.enabled: false`, no `RAY_ADDRESS` and `ray.externalCluster: false` (the
-default), the `openrag` pod starts its own Ray: chat, the indexer workers, the document parsers and the task
+This section is about `indexing.backend: ray`. Without Ray, the default, add worker
+pods or raise their `concurrency`: see [Indexing without Ray](#indexing-without-ray).
+
+With `ray.enabled: false`, no `RAY_ADDRESS` and `ray.externalCluster: false`, the `openrag` pod starts its own Ray: chat, the indexer workers, the document parsers and the task
 tracker share that pod's CPU, memory and GPU. Indexing then scales **vertically
 only**, by giving that pod more resources.
 
@@ -287,6 +290,66 @@ default, so set `ray.automountServiceAccountToken: true` too. Upgrades follow
 [Upgrades that change the indexer generation](#upgrades-that-change-the-indexer-generation).
 See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
 
+## Indexing without Ray
+
+By default (`indexing.backend: queue`, since UNRELEASED), uploads become jobs in
+PostgreSQL, and worker pods of their own index them. The chart renders no RayCluster
+and no `RAY_*` variable, and refuses the settings that belong to Ray. It needs
+`INDEXING_SECRETS_KEY`. `indexing.backend: ray` keeps indexing on Ray. To change the
+backend of a release that runs, see
+[the upgrade notes](/openrag/documentation/upgrading/#openrag-unreleased-indexing-without-ray).
+
+```yaml
+indexing:
+  workers:
+    cpu:
+      replicas: 2
+      concurrency: 4
+
+openrag:
+  resources:          # the API indexes nothing: it needs no GPU
+    requests: { cpu: "1", memory: "4Gi", nvidia.com/gpu: null }
+    limits: { cpu: "2", memory: "4Gi", nvidia.com/gpu: null }
+
+env:
+  secrets:
+    INDEXING_SECRETS_KEY: "" # openssl rand -base64 32 | tr '+/' '-_'
+```
+
+The `cpu` lane is the only one the chart deploys for now. It takes every file but
+the PDFs a preset sends to the local Marker or Docling, which wait until a GPU
+worker serves their lane. Audio goes to the speech-to-text endpoint: the chart
+sets `AUDIOLOADER=OpenAIAudioLoader`.
+
+- **Volumes.** The API and the workers share the `venv` and `model-weights`
+  volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
+  The chart refuses more than one worker pod unless these are `ReadWriteMany`.
+  With `ReadWriteOnce` and one worker, it keeps the API and the worker on the same
+  node: give them `nodeSelector` values that one node can satisfy.
+- **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
+  `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
+  chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
+  of a rollout. A single worker therefore uses half of a budget. The API and the
+  workers divide the same values separately, so a budget both use
+  (`VLM_SEMAPHORE`) reaches its endpoint twice.
+- **PostgreSQL connections.** The chart adds up every pool at full scale and
+  refuses to render when the total exceeds `indexing.postgres.maxConnections`
+  (100, PostgreSQL's default). If your server accepts another number, set it
+  there. During a rollout, stopped workers that are still finishing their jobs
+  can briefly add to that total.
+- **Stopping.** A stopped worker gives its running jobs
+  `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
+  queue. That cleanup is bounded too: a pod is gone at most about five minutes
+  after the grace, so five and a half minutes with the default of 25 seconds.
+- **Metrics.** The ingestion metrics are on each worker's own `/metrics`, port 9464,
+  behind `METRICS_TOKEN`. Set `indexing.workers.metrics.podMonitor.enabled` (and
+  `bearerTokenFromSecret`) to have the Prometheus Operator scrape them;
+  `monitoring.bundled` does it for you. Without it the ingestion alerts cannot fire.
+
+`openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
+the API only: repeat what the workers need, such as a CA bundle, under
+`indexing.workers.cpu`.
+
 ## Uploaded files in a bucket
 
 By default uploaded files are kept on the `data` volume (`DATA_DIR`, `/app/data`),
@@ -309,7 +372,7 @@ uploadStore:
 ```
 
 The chart renders `UPLOAD_STORE` and these `S3_*` settings into the env ConfigMap,
-which the `openrag` pods and every Ray pod read, so the API and the workers always
+which the `openrag` pods, the queue workers and every Ray pod read, so the API and the workers always
 use the same store. It refuses `UPLOAD_STORE`, `S3_BUCKET`, `S3_ENDPOINT_URL`,
 `S3_REGION`, `S3_ADDRESSING_STYLE`, `S3_PRESIGN_DOWNLOADS` and
 `S3_PRESIGN_ENDPOINT_URL` in `env.config`, `env.secrets` and `openrag.extraEnv`.
@@ -351,8 +414,8 @@ credentials but keep using the volume: that is the state the
 runs in, from an `openrag` pod, before the switch.
 
 Files being parsed are copied out of the bucket into each process's temporary
-directory (`S3_TEMP_DIR`, the system's by default), in the `openrag` pods and the
-Ray pods alike: count the largest accepted upload times the files parsed at once
+directory (`S3_TEMP_DIR`, the system's by default), in the `openrag` pods, the
+queue workers and the Ray pods alike: count the largest accepted upload times the files parsed at once
 in each pod's ephemeral storage. The API also spools request bodies, to the
 system's temporary directory (`TMPDIR`) whatever `S3_TEMP_DIR` says: size both when
 they are on different volumes.
@@ -361,8 +424,8 @@ they are on different volumes.
 
 | Volume | `uploadStore.type: fs` | `uploadStore.type: s3` |
 |---|---|---|
-| `data` (`/app/data`) | `openrag` pods and every Ray pod | `openrag` pods only, while `uploadStore.s3.mountDataVolume` is `true` (the default) |
-| `model-weights`, `venv` | `openrag` pods and every Ray pod | the same |
+| `data` (`/app/data`) | `openrag` pods, and the queue workers or every Ray pod | `openrag` pods only, while `uploadStore.s3.mountDataVolume` is `true` (the default) |
+| `model-weights`, `venv` | `openrag` pods, and the queue workers or every Ray pod | the same |
 
 With `s3`, nothing in a pod reads `DATA_DIR` but the store, which only uses the
 path to map the files older rows record to their keys, without reading the disk.
@@ -388,8 +451,9 @@ persistence:
 Only one node at a time can mount such a volume, so an upgrade stops the `openrag`
 pod before it starts the new one, and the API is down in between. With
 `ray.enabled: true`, keep `ReadWriteMany` to avoid that, or set
-`mountDataVolume: false` once the migration is done. With the embedded Ray (the
-default), an upgrade stops the pod first whatever the volume.
+`mountDataVolume: false` once the migration is done. With the embedded Ray
+(`indexing.backend: ray` and no cluster), an upgrade stops the pod first whatever
+the volume.
 Keep `ReadWriteMany` too while you may go back to `type: fs` with Ray pods on other
 nodes: they mount the volume again.
 
@@ -401,7 +465,7 @@ deleted and created again, with its content copied first.
 
 For the default direct-API deployment, startup and liveness probes use
 `/health_check`, while the readiness probe uses `/ready`. With
-`INDEXING_BACKEND=queue`, `/ready` checks that the `jobs` table can be read
+`INDEXING_BACKEND=queue`, the default, `/ready` checks that the `jobs` table can be read
 (`checks.queue`) instead of Ray (`checks.ray`), and `GET /actors/` answers an
 empty list with `"backend": "queue"`. When
 `ENABLE_RAY_SERVE=true`, the chart automatically uses exec probes against the
@@ -727,7 +791,8 @@ On a cluster with no monitoring of its own, `monitoring.bundled: true` installs
 kube-prometheus-stack in the release: Prometheus Operator, Prometheus,
 Alertmanager, Grafana, node-exporter and kube-state-metrics. It also turns on the
 dashboard ConfigMaps, OpenRAG's alert rules, the API `ServiceMonitor` and, unless the API
-attaches to an external Ray cluster, the Ray `PodMonitor`:
+attaches to an external Ray cluster, the Ray `PodMonitor` (with `indexing.backend: queue`,
+the queue workers' instead):
 
 ```yaml
 monitoring:
@@ -1019,7 +1084,9 @@ milvus:
 ```
 
 Ray gets a `PodMonitor` rather than a `ServiceMonitor` because every Ray node
-exports its own metrics, on port 8090. With `ray.enabled=false` (the default) the
+exports its own metrics, on port 8090. Both need `indexing.backend: ray`: without Ray
+the chart refuses this `PodMonitor`, and the
+[worker one](#indexing-without-ray) takes its place. With `ray.enabled=false` (the default) the
 only Ray node is embedded in the `openrag` pod: the chart pins its metrics port to
 8090 with `RAY_METRICS_EXPORT_PORT`, declares it as `ray-metrics`, and the
 `PodMonitor` selects that pod instead of the RayCluster's. With `ray.enabled=false`
@@ -1034,6 +1101,19 @@ stored under the same `openrag_*` names the API's `/metrics` uses, and the alert
 rules match them. Ray's own `ray_*` metrics keep their names. Milvus already exports from all five components (proxy,
 mixcoord, datanode, querynode, streamingnode); only its `ServiceMonitor` is new.
 None of the three endpoints authenticates, so none is routed through the Ingress.
+
+With `indexing.backend: queue` there is no Ray to scrape. Replace the `ray` block with
+the workers' `PodMonitor`, which `networkPolicy.metricsFrom` covers as well:
+
+```yaml
+indexing:
+  workers:
+    metrics:
+      podMonitor:
+        enabled: true
+        labels: { release: <Prometheus release name> }
+        bearerTokenFromSecret: true                  # sends env.secrets.METRICS_TOKEN
+```
 
 The Postgres exporter signs in as the `postgres` superuser, with the password in
 the sub-chart's Secret. Unless `postgresql.auth.postgresPassword` or
@@ -1068,11 +1148,11 @@ Three things can go wrong without failing the install:
   whole Ray cluster, so leave it for a maintenance window:
   `kubectl delete pod -n <release namespace> -l ray.io/cluster=<RayCluster name>,ray.io/node-type=head`.
 
-Once enabled, this should return 1 for every Ray node, the Postgres pod and the
-five Milvus pods:
+Once enabled, this should return 1 for every Ray node or queue worker, the Postgres
+pod and the five Milvus pods:
 
 ```promql
-up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|postgresql|milvus).*"}
+up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|indexing-worker|postgresql|milvus).*"}
 ```
 
 ### What to watch

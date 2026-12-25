@@ -351,20 +351,21 @@ writes to the collection while the migration runs:
 <Tabs>
   <TabItem label="GPU">
 ```bash
-docker compose stop openrag
+docker compose stop openrag indexing-worker-cpu
 docker compose ps
 ```
   </TabItem>
   <TabItem label="CPU">
 ```bash
-docker compose --profile cpu stop openrag-cpu
+docker compose --profile cpu stop openrag-cpu indexing-worker-cpu
 docker compose --profile cpu ps
 ```
   </TabItem>
 </Tabs>
 
 Before the next step, `ps` must show Milvus healthy and PostgreSQL running (`rdb`
-has no health check), and no OpenRAG container.
+has no health check), and no OpenRAG container, the queue worker
+(`indexing-worker-cpu`, since UNRELEASED) included.
 
 ### Step 2 — Dry-run (inspect, no changes)
 

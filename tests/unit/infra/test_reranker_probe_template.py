@@ -11,6 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CHART_DIR = ROOT / "infra" / "charts" / "openrag-stack"
 HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
+INDEXING_KEY = "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key"
 requires_helm = pytest.mark.skipif(HELM is None, reason="Helm is not installed")
 
 DEFAULT_MODEL = "Alibaba-NLP/gte-multilingual-reranker-base"
@@ -48,7 +49,7 @@ def _isolated_chart(tmp_path: Path) -> Path:
 def _render(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     assert HELM is not None
     return subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), *args],
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--set", INDEXING_KEY, *args],
         check=False,
         capture_output=True,
         text=True,
@@ -100,7 +101,7 @@ def _render_without_default_probes(tmp_path: Path, *args: str) -> subprocess.Com
     del values["reranker"]["probes"]
     (chart / "values.yaml").write_text(yaml.safe_dump(values), encoding="utf-8")
     assert HELM is not None
-    return subprocess.run([HELM, "template", "test", str(chart), *args], check=False, capture_output=True, text=True)
+    return subprocess.run([HELM, "template", "test", str(chart), "--set", INDEXING_KEY, *args], check=False, capture_output=True, text=True)
 
 
 def _container_without_default_probes(tmp_path: Path, *args: str) -> dict:

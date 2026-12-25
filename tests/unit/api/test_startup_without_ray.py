@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from core.utils.exceptions import ConfigError
+from core.utils.exceptions import ConfigError, IndexingBackendNotChosenError
 from cryptography.fernet import Fernet
 from services.inference import runtime
 
@@ -128,6 +128,17 @@ async def test_a_refused_configuration_stops_the_startup_before_anything_starts(
         await _run_lifespan(main)
 
     assert startup == []
+
+
+async def test_an_unasked_switch_stops_the_api_instead_of_serving_degraded(main, monkeypatch, startup):
+    _backend(main, monkeypatch, "queue")
+    container = main.ServiceContainer(main.settings)
+    container.initialize = AsyncMock(side_effect=IndexingBackendNotChosenError())
+
+    with pytest.raises(IndexingBackendNotChosenError):
+        await _run_lifespan(main)
+
+    container.shutdown.assert_awaited_once()
 
 
 async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(main, monkeypatch, startup):

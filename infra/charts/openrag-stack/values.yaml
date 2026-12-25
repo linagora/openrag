@@ -30,11 +30,12 @@ networkPolicy:
   externalPorts:
     - 8080  # openrag API/UI & admin-ui
     # - 8265  # ray dashboard - Security issue, the ray dashboard is not protected by any auth, so it should not be exposed to the public internet.
-  # Peers allowed to scrape the datastore exporters: Ray (8090), Postgres (9187)
-  # and Milvus (9091). Pods in this namespace already can; a Prometheus in
-  # another one cannot until it is listed here, and its targets report
+  # Peers allowed to scrape the metrics ports: Ray (8090), the queue workers
+  # (9464), Postgres (9187) and Milvus (9091). Pods in this namespace already
+  # can; a Prometheus in another one cannot until it is listed here, and its
+  # targets report
   # `up == 0`. Each port opens only on the pods that export it, and only to
-  # these peers — never through externalPorts: none of the three
+  # these peers — never through externalPorts: only the workers' port
   # authenticates, and Milvus's 9091 also serves /debug/pprof. Standard
   # NetworkPolicyPeer entries, e.g.
   #   - namespaceSelector:
@@ -388,6 +389,74 @@ uploadStore:
     # false once both are behind you, and no pod mounts the volume. The claim
     # itself stays (helm.sh/resource-policy: keep).
     mountDataVolume: true
+
+# === What runs the indexing ===
+# queue: jobs in Postgres, run by the worker Deployments below, without Ray.
+# The chart then renders no RayCluster and no RAY_* variable, and refuses the
+# settings that belong to Ray. env.secrets.INDEXING_SECRETS_KEY is required. The
+# openrag pod indexes nothing, so it needs no GPU: see kubernetes.md, "Indexing
+# without Ray".
+# ray: the Ray actors, in the openrag pod or a RayCluster (the ray section).
+# To change the backend of a running release, first wait until no task is active,
+# then stop every openrag and worker pod yourself: see upgrading.md, "indexing
+# without Ray". helm upgrade refuses while they run, but Argo CD, which looks
+# nothing up in the cluster, rolls the new pods beside the old ones.
+indexing:
+  backend: queue
+  # Checked at render: every pool at full scale, one rollout pod per Deployment
+  # included, must fit the server. The chart can't read an external server's
+  # limit, nor a change to the bundled one's.
+  postgres:
+    # The server's max_connections; 100 is PostgreSQL's default.
+    maxConnections: 100
+    # Left to everything else: superuser sessions, an exporter, a migration.
+    reservedConnections: 10
+  workers:
+    # How long running jobs get to finish when a pod stops; the rest go back to
+    # the queue. terminationGracePeriodSeconds follows it.
+    shutdownGraceSeconds: 25
+    metrics:
+      # Prometheus Operator discovery of each worker's GET /metrics (port 9464);
+      # needs the monitoring.coreos.com CRDs. Without Ray the ingestion series
+      # exist there only, so without it their alerts cannot fire.
+      # monitoring.bundled turns it on, with the bearer.
+      podMonitor:
+        enabled: false
+        # e.g. release: kube-prometheus-stack — see ray.metrics.podMonitor.labels.
+        labels: {}
+        interval: 30s
+        scrapeTimeout: 10s
+        # Send METRICS_TOKEN from the env Secret: like the API's, the route
+        # answers 403 without it unless METRICS_ALLOW_UNAUTHENTICATED is on.
+        bearerTokenFromSecret: false
+    # The workers run the openrag image with its serviceAccountName and security
+    # contexts. openrag.extraEnv and its volumes are the API's alone: repeat
+    # here what the workers need too.
+    #
+    # The cpu lane: every file but the PDFs parsed by the local Marker or Docling.
+    cpu:
+      # At least 1. More than 1 needs ReadWriteMany for the venv and the model
+      # weights, and for the uploads unless uploadStore.type is s3.
+      replicas: 1
+      # Jobs one pod runs at once.
+      concurrency: 4
+      # Postgres connections one pod opens, plus one for its heartbeat. More
+      # than concurrency.
+      postgresPoolMaxSize: 8
+      resources:
+        requests:
+          cpu: "2"
+          memory: "8Gi"
+        limits:
+          cpu: "4"
+          memory: "8Gi"
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
 
 # === Shared security defaults ===
 # Pod Security Standards "restricted" baseline, merged into each workload's
@@ -1093,7 +1162,7 @@ openrag:
       cpu: "4"
       memory: "16Gi"
       nvidia.com/gpu: 1
-  # More than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
+  # With indexing.backend ray, more than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
   # RAY_ADDRESS or ENABLE_RAY_SERVE=true, or an external cluster through
   # RAY_ADDRESS (or ray.externalCluster). With the embedded Ray each pod has its
   # own task state, and the chart refuses to render (see upgrading.md).
@@ -1436,6 +1505,9 @@ env:
     AUTH_TOKEN: "" # API KEY for OpenRAG
     METRICS_TOKEN: "" # Bearer for Prometheus on GET /metrics; empty = 403 unless METRICS_ALLOW_UNAUTHENTICATED
     HF_TOKEN: "" # HuggingFace token
+    # Required, unless indexing.backend is ray: comma-separated Fernet keys, the current
+    # one first. Generate one with: openssl rand -base64 32 | tr '+/' '-_'
+    # INDEXING_SECRETS_KEY: ""
     RERANKER_API_KEY: "EMPTY"  # Set when using an external reranker that requires authentication
 
 # Arbitrary additional Kubernetes objects rendered at install time.

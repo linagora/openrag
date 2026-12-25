@@ -1,4 +1,4 @@
-"""The indexing queue's worker in Compose: off by default, never mistaken for the API."""
+"""The indexing queue's worker in Compose: started with the API, never mistaken for it."""
 
 import re
 from pathlib import Path
@@ -13,10 +13,16 @@ def _services() -> dict:
     return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
 
 
-def test_the_worker_runs_only_under_the_queue_profile() -> None:
-    worker = _services()["indexing-worker-cpu"]
+def test_the_worker_starts_with_either_api() -> None:
+    """The queue is the default backend (#1590): an API without its worker would leave every upload QUEUED."""
+    from di.indexing_worker import parse_args
 
-    assert worker["profiles"] == ["queue"]
+    services = _services()
+    worker = services["indexing-worker-cpu"]
+
+    assert worker["profiles"] == services["openrag"]["profiles"] + services["openrag-cpu"]["profiles"]
+    # With INDEXING_BACKEND=ray it leaves the files to Ray, and Compose leaves it stopped: it exits with 0.
+    assert parse_args(worker["command"][5:]).exit_on_ray
     assert worker["restart"] == "on-failure"
     assert worker["command"][:5] == ["uv", "run", "--no-dev", "-m", "di.indexing_worker"]
     assert worker["command"][5:7] == ["--lane", "cpu"]
@@ -99,7 +105,7 @@ def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
     """Ahmath on #1614: a worker the S3 overlay leaves on the filesystem can't read an upload the API stored in the
     bucket, and one the logging overlay leaves out logs plain text Alloy doesn't ship. Every queue worker service
     gets the API's store, JSON logs, and Alloy's keep rule."""
-    workers = {name for name, service in _services().items() if "queue" in (service.get("profiles") or [])}
+    workers = {name for name, service in _services().items() if "di.indexing_worker" in (service.get("command") or [])}
     s3 = yaml.safe_load((COMPOSE_DIR / "s3.docker-compose.yaml").read_text(encoding="utf-8"))["services"]
     logging = yaml.safe_load((COMPOSE_DIR / "logging.docker-compose.yaml").read_text(encoding="utf-8"))["services"]
     alloy = (COMPOSE_DIR / "alloy" / "config.alloy").read_text(encoding="utf-8")

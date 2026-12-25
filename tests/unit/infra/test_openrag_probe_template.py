@@ -43,6 +43,8 @@ def _render_openrag(chart: Path, *args: str) -> subprocess.CompletedProcess[str]
             str(chart),
             "--show-only",
             "templates/openrag.yaml",
+            "--set",
+            "indexing.backend=ray",
             *args,
         ],
         check=False,

@@ -74,7 +74,7 @@ def _generate(key: str) -> str:
     if key == "CHAINLIT_AUTH_SECRET":
         # The value the documentation tells operators to generate.
         return secrets.token_urlsafe(32)
-    if key == "OIDC_TOKEN_ENCRYPTION_KEY":
+    if key in ("OIDC_TOKEN_ENCRYPTION_KEY", "INDEXING_SECRETS_KEY"):
         # Fernet requires 32 random bytes encoded as padded URL-safe base64.
         return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
     if key == "MINIO_ACCESS_KEY":

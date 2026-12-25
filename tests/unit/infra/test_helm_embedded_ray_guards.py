@@ -21,6 +21,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CHART_DIR = ROOT / "infra" / "charts" / "openrag-stack"
 HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
+RAY = ("--set", "indexing.backend=ray")
 requires_helm = pytest.mark.skipif(HELM is None, reason="Helm is not installed")
 
 NO_GPU_RESOURCES = '{"requests":{"nvidia.com/gpu":null},"limits":{"nvidia.com/gpu":null}}'
@@ -42,7 +43,7 @@ def _isolated_chart(tmp_path: Path) -> Path:
 def _render(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     assert HELM is not None
     return subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *args],
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY, *args],
         check=False,
         capture_output=True,
         text=True,

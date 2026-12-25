@@ -69,6 +69,79 @@ def test_command_runs_only_after_dropping_root(tmp_path: Path) -> None:
     ]
 
 
+_FAKE_UV = 'echo "uv $*" >> "$UV_LOG"; [ "$1" != sync ] || sleep "${UV_SYNC_SECONDS:-0}"; echo "end $1" >> "$UV_LOG"'
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the root branch touches /app")
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+def test_containers_started_together_fill_the_shared_venv_one_at_a_time(tmp_path: Path) -> None:
+    """The API and the queue worker start together on an empty volume, where two `uv run` that create the
+    environment at once can stop one of them with an error (#1590)."""
+    _shim(tmp_path, "uv", _FAKE_UV)
+    log = tmp_path / "log"
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "UV_LOG": str(log),
+        "UV_SYNC_SECONDS": "0.5",
+        "VENV_SYNC_LOCK": str(tmp_path / "lock"),
+    }
+    commands = ([], ["uv", "run", "--no-dev", "-m", "di.indexing_worker"])
+    started = [
+        subprocess.Popen(["bash", str(ENTRYPOINT), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for args in commands
+    ]
+    for process in started:
+        _, stderr = process.communicate(timeout=30)
+        assert process.returncode == 0, stderr
+
+    lines = log.read_text().splitlines()
+    syncs = [line for line in lines if line in ("uv sync --no-dev --inexact", "end sync")]
+    assert syncs == ["uv sync --no-dev --inexact", "end sync"] * 2
+    # Each one runs its own command, after its own sync.
+    assert lines.index("end sync") < min(i for i, line in enumerate(lines) if line.startswith("uv run"))
+    assert "uv run --no-dev -m di.indexing_worker" in lines
+    assert any("uvicorn api.main:app" in line for line in lines)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the root branch touches /app")
+@pytest.mark.parametrize("command", [["uv", "run", "--no-sync", "x"], ["uv", "--version"], ["sh", "-c", "true"]])
+def test_other_commands_do_not_sync_the_venv(tmp_path: Path, command: list[str]) -> None:
+    _shim(tmp_path, "uv", _FAKE_UV)
+    log = tmp_path / "log"
+    log.touch()
+
+    result = _run(command, tmp_path, {"UV_LOG": str(log), "VENV_SYNC_LOCK": str(tmp_path / "lock")})
+
+    assert result.returncode == 0, result.stderr
+    assert "sync" not in log.read_text().replace("--no-sync", "")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the root branch touches /app")
+def test_a_venv_something_else_synced_is_left_alone(tmp_path: Path) -> None:
+    """The chart sets UV_NO_SYNC: its init container synced the volume, maybe for a newer image than this one."""
+    _shim(tmp_path, "uv", _FAKE_UV)
+    log = tmp_path / "log"
+
+    result = _run(
+        ["uv", "run", "x"], tmp_path, {"UV_LOG": str(log), "VENV_SYNC_LOCK": str(tmp_path / "lock"), "UV_NO_SYNC": "1"}
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["uv run x", "end run"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the root branch touches /app")
+def test_without_a_lock_file_the_command_still_runs(tmp_path: Path) -> None:
+    """A read-only model weights volume: `uv run` installs the packages, as before."""
+    _shim(tmp_path, "uv", _FAKE_UV)
+    log = tmp_path / "log"
+
+    result = _run(["uv", "run", "x"], tmp_path, {"UV_LOG": str(log), "VENV_SYNC_LOCK": str(tmp_path / "no" / "lock")})
+
+    assert result.returncode == 0, result.stderr
+    assert "uv run x" in log.read_text().splitlines()
+
+
 def test_api_image_passes_run_arguments_to_entrypoint() -> None:
     # The shell form (`ENTRYPOINT ../entrypoint.sh`) silently drops the command
     # given to `docker run` / `docker compose run`.

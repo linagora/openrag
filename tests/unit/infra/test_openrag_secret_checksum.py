@@ -13,6 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CHART_DIR = ROOT / "infra" / "charts" / "openrag-stack"
 HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
+INDEXING_KEY = "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key"
 pytestmark = pytest.mark.skipif(HELM is None, reason="Helm is not installed")
 
 
@@ -32,7 +33,7 @@ def chart(tmp_path: Path) -> Path:
 def _pod_annotations(chart: Path, *args: str) -> dict:
     assert HELM is not None
     rendered = subprocess.run(
-        [HELM, "template", "test", str(chart), "--show-only", "templates/openrag.yaml", *args],
+        [HELM, "template", "test", str(chart), "--show-only", "templates/openrag.yaml", "--set", INDEXING_KEY, *args],
         check=True,
         capture_output=True,
         text=True,

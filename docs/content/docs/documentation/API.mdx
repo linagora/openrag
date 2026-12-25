@@ -56,7 +56,8 @@ GET /ready
 
 Readiness returns 503 when PostgreSQL, Milvus, or the indexing backend is
 unavailable: `checks.ray` with `INDEXING_BACKEND=ray`, or since 2.3.8
-`checks.queue`, whether the `jobs` table can be read, with `queue`. It also
+`checks.queue`, whether the `jobs` table can be read, with `queue`, the default since
+UNRELEASED. It also
 reports the health of default and partition-referenced inference endpoints, plus
 broken preset references. Those model findings are informational because one
 tenant's configuration must not remove a healthy shared API replica from
@@ -345,16 +346,14 @@ bytes is not kept: the file name, size and content hash come from the new file, 
 `language`, it is detected from the new text). The indexing callback echoes only the
 metadata the request sent.
 
-The kept metadata is read when the task is queued. A metadata update still running then, or
-made after that while the replace runs, is lost; with `FILE_FENCES=postgres` it is refused
-instead (see
-[Concurrent operations on one file](#concurrent-operations-on-one-file)). So is a value
-written by another replace of the same file still running: a second replace reads the
-metadata as it was before the first one's write, and puts back a value the first one changed
-unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
-with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
+The kept metadata is read when the task is queued. A metadata update or a second replace sent while
+the replace runs is refused with a `409` (see
+[Concurrent operations on one file](#concurrent-operations-on-one-file)). With `FILE_FENCES=ray`,
+the default before UNRELEASED, both are accepted: the update is lost, and the second replace reads
+the metadata as it was before the first one's write, so it puts back a value the first one changed
+unless it sends that key itself.
 
-Since UNRELEASED, with `INDEXING_BACKEND=queue`, the second replace is accepted and nothing is put
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the default, the second replace is accepted and nothing is put
 back: the kept metadata is read once the replace holds the file, after the one before it has ended.
 
 **Parameters:** Same as POST endpoint
@@ -366,10 +365,10 @@ back: the kept metadata is read once the replace holds the file, after the one b
 - `409 Conflict`, with the code as the `[CODE]` prefix of `detail`:
   - `DOCUMENT_CONTENT_EXISTS`: content deduplication finds the same bytes held by
     another file, or by a task still indexing this one (`extra.existing_file_id`).
-    A replace is not refused for a task already indexing the file, so it never
-    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`:
-    on the Ray backend for any replace, on the queue for one identical to a replace
-    not finished yet. See [Concurrent operations on one file](#concurrent-operations-on-one-file).
+  - `DOCUMENT_INDEXING_IN_PROGRESS`: a task is already indexing this file. On the queue
+    backend, only a replace identical to one not finished yet gets it; with
+    `FILE_FENCES=ray`, no replace does. See
+    [Concurrent operations on one file](#concurrent-operations-on-one-file).
   - `DOCUMENT_CONTENT_CLAIM_LOST`: the content reservation taken for this upload
     expired before indexing started. Nothing was queued; retry the request.
   - `DOCUMENT_DELETE_IN_PROGRESS`: this `file_id` is being deleted. The content
@@ -434,19 +433,19 @@ Nothing is left behind when a copy is refused or fails: the chunks it wrote are 
 
 #### Concurrent operations on one file
 
-With [`FILE_FENCES=postgres`](/openrag/documentation/env_vars/) (not yet the default), one operation
-changes a file at a time: an upload, a replace, a delete, a metadata update, or a copy into it.
+With [`FILE_FENCES=postgres`](/openrag/documentation/env_vars/), the default since UNRELEASED, one
+operation changes a file at a time: an upload, a replace, a delete, a metadata update, or a copy into it.
 Another one arriving meanwhile is answered:
 
 | Arriving | While the file is indexed | While it is deleted | While its metadata is updated |
 |---|---|---|---|
 | Upload (`POST`) or replace (`PUT`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
-| Delete | Stops the indexing and deletes the file | Waits for it, then `409 DOCUMENT_DELETE_IN_PROGRESS` after 60 s | Waits for it, then `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` after 60 s |
+| Delete | Stops the indexing and deletes the file | Waits for it, then `409 DOCUMENT_DELETE_IN_PROGRESS` after 60 s (at once with `INDEXING_BACKEND=queue`) | Waits for it, then `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` after 60 s (at once with `INDEXING_BACKEND=queue`) |
 | Metadata update (`PATCH`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, of this file | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 
-Since UNRELEASED, with `INDEXING_BACKEND=queue`, a replace arriving while the file is indexed is
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the default, a replace arriving while the file is indexed is
 accepted instead, and the last one sent is the version kept. The exception is a replace identical to
 one not finished yet (same bytes, metadata, workspaces, callback URL and token, and indexing
 options): it answers `409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. With
@@ -672,6 +671,8 @@ Create an empty partition; you automatically become its **owner**. Returns `201 
 DELETE /partition/{partition}
 ```
 Permanently delete a partition and **all** its files and chunks. **Owner** only. Returns `204 No Content`. This cannot be undone.
+
+With `FILE_FENCES=postgres`, the default, the uploaded files are deleted too, in the background after the answer. If the API stops before that ends, some stay in the upload store: [`scripts/find_orphan_originals.py --delete`](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses) removes those older than 24 hours, or than `--min-age-hours`.
 
 The `default` partition, created at startup, cannot be deleted: the request returns `409 Conflict` (`DEFAULT_PARTITION_PROTECTED`). Delete its files instead. Deleting a user who owns it keeps the partition, removes their membership and makes the default admin (user 1) its owner.
 
@@ -1438,7 +1439,7 @@ curl -X POST http://localhost:8080/v1/tools/execute \
 }
 ```
 
-Since UNRELEASED, with `INDEXING_BACKEND=queue` and `PDFLOADER` set to
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the default, and `PDFLOADER` set to
 `MarkerLoader` or `DoclingLoader`, `extractText` refuses a PDF, and an email
 with a PDF attached, with `409` and the code `PDF_LOADER_NEEDS_RAY`: those
 loaders then run in the indexing workers only. Other files, and indexing the

@@ -110,6 +110,20 @@ class ConfigError(OpenRAGError):
         super().__init__(message, code=code, status_code=500, **kwargs)
 
 
+class IndexingBackendNotChosenError(ConfigError):
+    """The queue is the backend by default only, on a database that has indexed files with Ray."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            "This deployment has indexed files with Ray, INDEXING_BACKEND is not set, and its default is now queue. "
+            'Set INDEXING_BACKEND=ray to stay on Ray, or read "indexing without Ray" in upgrading.md, '
+            "then set INDEXING_BACKEND=queue and keep it set. Set the environment variable: "
+            "loader.indexing_backend in the config file doesn't count here.",
+            code="INDEXING_BACKEND_NOT_CHOSEN",
+            **kwargs,
+        )
+
+
 class RegistryError(OpenRAGError):
     """Registry lookup errors (unknown component name)."""
 

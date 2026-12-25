@@ -15,8 +15,8 @@ indicate it.
 | Target | Produced by | How to scrape |
 |---|---|---|
 | The API's `/metrics` | The API process | `ServiceMonitor` on the API Service; the `openrag` job on Compose |
-| Ray's metrics agent, on every Ray node | Every Ray actor — indexing workers, and the API itself under `ENABLE_RAY_SERVE=true` | `PodMonitor` on the Ray pods; the `openrag-ray` job on Compose |
-| A queue worker's `/metrics`, on port `9464` | The queue workers (`INDEXING_BACKEND=queue`) | The `openrag-indexing-worker` job on Compose, which finds every worker by DNS |
+| Ray's metrics agent, on every Ray node | Every Ray actor — indexing workers, and the API itself under `ENABLE_RAY_SERVE=true` | `PodMonitor` on the Ray pods; the `openrag-ray` job on Compose, which has a target with `INDEXING_BACKEND=ray` only |
+| A queue worker's `/metrics`, on port `9464` | The queue workers (`INDEXING_BACKEND=queue`, the default) | `PodMonitor` on the worker pods (`indexing.workers.metrics.podMonitor`, off by default; `monitoring.bundled` turns it on); the `openrag-indexing-worker` job on Compose, which finds every worker by DNS |
 
 Without Ray, indexing runs in queue workers, plain processes that record the
 same metrics, under the same names and labels, through `prometheus_client`. A
@@ -147,8 +147,8 @@ Supporting metrics:
 | `openrag_object_store_bytes_total` | counter | `store`, `direction` | both | How much is written to and read from it |
 | `openrag_object_store_temp_bytes` | gauge | `store` | both | Local copies on the process's temporary disk (S3 only); a local copy counts once downloaded |
 
-The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
-with the default `ray`, none of them is created.
+The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`,
+the default; with `ray`, none of them is created.
 
 The four `openrag_object_store_*` metrics come from the store of uploaded
 files, whichever `UPLOAD_STORE` picks (`store` is `fs` or `s3`), in every process

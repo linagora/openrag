@@ -19,10 +19,27 @@ writable by its owner only:
 - With `--output -`, the backup goes to standard output, and the permissions are those of the file
   you redirect it to.
 
+:::caution
+A backup holds the catalog rows and the chunks, not the uploaded files. With
+`FILE_FENCES=postgres`, the default since UNRELEASED, deleting a partition deletes its uploaded
+files too. After a restore, search works, but the original files can't be downloaded
+(`/static` answers `404`) or indexed again. Back up `DATA_DIR`, or the bucket with
+`UPLOAD_STORE=s3`, as well.
+:::
+
 ## Backup one partition
 
 :::caution
-It's better to stop `openrag-cpu` (or `openrag`) service before starting backup.
+Stop everything that writes before the backup, or it can pair a file's old catalog row with
+its new chunks:
+
+- On Compose, stop the API and the queue worker, which runs on its own since UNRELEASED:
+  `docker compose stop openrag indexing-worker-cpu`, or
+  `docker compose --profile cpu stop openrag-cpu indexing-worker-cpu`. The command returns once
+  they have stopped, which can take a few minutes if files are being indexed. Start them again
+  after the backup.
+- On Kubernetes, scale the API and the indexing worker Deployments to 0, and wait for their
+  pods to be gone.
 :::
 
 ```bash

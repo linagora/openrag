@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from core.config.indexation import LoaderConfig
+from core.config.indexation import AUDIO_FORMATS, LoaderConfig
 from core.config.indexing_backend import check_indexing_backend, uses_ray
 from core.config.loader import load_config
 from core.utils.exceptions import ConfigError
@@ -39,12 +39,50 @@ def _settings(
     )
 
 
-def test_ray_is_the_default(monkeypatch):
-    # Neither the environment nor a developer's .env, which load_config merges, may set it.
-    monkeypatch.delenv("INDEXING_BACKEND", raising=False)
+def test_the_fences_are_in_postgres_by_default(monkeypatch):
+    """In the model and in the shipped config file (#1581): ``queue`` needs it, and ``ray`` works with it."""
+    monkeypatch.delenv("FILE_FENCES", raising=False)
     monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
-    assert LoaderConfig().indexing_backend == "ray"
-    assert load_config().loader.indexing_backend == "ray"
+    assert LoaderConfig().file_fences == "postgres"
+    assert load_config().loader.file_fences == "postgres"
+
+
+@pytest.fixture
+def no_env(monkeypatch):
+    """Neither the environment nor a developer's .env, which load_config merges, sets what these tests read."""
+    for name in ("INDEXING_BACKEND", "AUDIOLOADER", "FILE_FENCES", "ENABLE_RAY_SERVE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+
+
+def test_the_queue_is_the_default(no_env):
+    """In the model and in the shipped config file (#1590)."""
+    assert LoaderConfig().indexing_backend == "queue"
+    assert load_config().loader.indexing_backend == "queue"
+
+
+def test_a_default_install_starts_with_only_the_callback_key(no_env):
+    check_indexing_backend(load_config(), {"INDEXING_SECRETS_KEY": _KEY})
+
+
+@pytest.mark.parametrize(("backend", "loader"), [("queue", "OpenAIAudioLoader"), ("ray", "LocalWhisperLoader")])
+def test_the_backend_picks_the_default_audio_loader(no_env, monkeypatch, backend, loader):
+    """Local Whisper transcribes on Ray: only ``ray`` can have it as its default."""
+    monkeypatch.setenv("INDEXING_BACKEND", backend)
+
+    for config in (load_config().loader, LoaderConfig(indexing_backend=backend)):
+        loaders = config.file_loaders.model_dump()
+        assert {loaders[ext] for ext in AUDIO_FORMATS} == {loader}
+        assert None not in loaders.values()
+
+
+def test_a_loader_the_operator_names_is_kept(no_env, monkeypatch):
+    """Even one the backend refuses: startup says so, instead of another loader replacing it."""
+    assert LoaderConfig(file_loaders={"mp3": "LocalWhisperLoader"}).file_loaders.mp3 == "LocalWhisperLoader"
+    monkeypatch.setenv("AUDIOLOADER", "LocalWhisperLoader")
+
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader"):
+        check_indexing_backend(load_config(), {"INDEXING_SECRETS_KEY": _KEY})
 
 
 def test_the_env_variable_sets_the_backend(monkeypatch):

@@ -452,3 +452,15 @@ async def test_deleting_the_file_ends_a_committed_job_left_queued(postgres_store
         ttl_seconds=60,
     )
     assert again.holder_id == "ray-update"
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.COMPLETED])
+async def test_a_ray_task_shows_the_deployment_indexed_on_ray(postgres_store, waiting, status):
+    """Finished ones count, queue jobs don't."""
+    repo = postgres_store.job_repo
+    await postgres_store.pool.execute("DELETE FROM jobs WHERE lane IS NULL")
+    assert await repo.has_ray_jobs() is False
+
+    await repo.upsert_job(IndexationJob(id="ray-task", partition=PARTITION, file_id="ray-file", status=status))
+
+    assert await repo.has_ray_jobs() is True

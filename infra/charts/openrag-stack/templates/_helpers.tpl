@@ -308,10 +308,11 @@ and starts no metrics agent, so nothing would listen on the embedded Ray's
 port: a monitor on it is a target that is always down. Only env.config and
 env.secrets are visible here; a RAY_ADDRESS supplied through env.existingSecret
 or an external secrets provider is not, which is what ray.externalCluster says.
+Never with indexing.backend queue, where no pod starts Ray.
 */}}
 {{- define "openrag-stack.embeddedRay" -}}
 {{- $address := include "openrag-stack.rayAddress" . -}}
-{{- if and (not .Values.ray.enabled) (not $address) (not .Values.ray.externalCluster) -}}true{{- else -}}false{{- end -}}
+{{- if and (not .Values.ray.enabled) (not $address) (not .Values.ray.externalCluster) (ne (include "openrag-stack.queueBackend" .) "true") -}}true{{- else -}}false{{- end -}}
 {{- end }}
 
 {{/*
@@ -402,10 +403,10 @@ migration script can run in an openrag pod before the switch.
 Whether a pod mounts the data volume (DATA_DIR): "true" or "false". With
 uploadStore.type fs every pod that indexes reads the uploads from it. With s3
 the uploads are in the bucket and nothing else reads DATA_DIR, so the Ray pods
-leave it out; the openrag pods keep it while uploadStore.s3.mountDataVolume is
+and the queue workers leave it out; the openrag pods keep it while uploadStore.s3.mountDataVolume is
 true, for the migration script and a rollback to fs.
 
-Usage: {{ include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "openrag") }} (pod: openrag or ray)
+Usage: {{ include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "openrag") }} (pod: openrag, ray or worker)
 */}}
 {{- define "openrag-stack.mountsDataVolume" -}}
 {{- $s3 := eq (include "openrag-stack.uploadStoreS3" .root) "true" -}}
@@ -482,8 +483,9 @@ Refuse uploadStore settings the pods would not run with.
   env.secrets or openrag.extraEnv: the container env entries win over the env
   Secret, so that copy would be silently ignored, and a second extraEnv entry
   of the same name is a duplicate.
-- With ray.enabled, the access key pair in openrag.extraEnv: the Ray pods don't
-  get it, and their workers read the uploads from the bucket.
+- With ray.enabled or indexing.backend queue, the access key pair in
+  openrag.extraEnv: the Ray pods and the queue workers don't get it, and they
+  read the uploads from the bucket.
 - AWS_SECRET_ACCESS_KEY in env.config, a ConfigMap anyone who reads the
   namespace's ConfigMaps can read.
 */}}
@@ -527,12 +529,359 @@ Refuse uploadStore settings the pods would not run with.
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- else if .Values.ray.enabled -}}
+{{- else if or .Values.ray.enabled (eq (include "openrag-stack.queueBackend" .) "true") -}}
 {{- range $key := list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
 {{- if has $key $extraEnv -}}
-{{- fail (printf "openrag.extraEnv sets %s, which the Ray pods don't get, and their workers read the uploads from the bucket. Put the key pair in uploadStore.s3.existingSecret or env.secrets." $key) -}}
+{{- $readers := ternary "the Ray pods don't get, and their workers read" "the queue workers don't get, and they read" (eq (include "openrag-stack.queueBackend" $) "false") -}}
+{{- fail (printf "openrag.extraEnv sets %s, which %s the uploads from the bucket. Put the key pair in uploadStore.s3.existingSecret or env.secrets." $key $readers) -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether indexing runs on the Postgres queue (indexing.backend queue) instead of
+Ray: "true" or "false".
+*/}}
+{{- define "openrag-stack.queueBackend" -}}
+{{- $backend := toString (dig "backend" "queue" (.Values.indexing | default dict)) -}}
+{{- if not (has $backend (list "ray" "queue")) -}}
+{{- fail (printf "indexing.backend is %q; set it to ray or queue." $backend) -}}
+{{- end -}}
+{{- if eq $backend "queue" -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+Refuses to change the backend of a release whose pods still run: the API, or the
+worker, on queue would start beside an API on ray and fail its running tasks.
+The live ConfigMap says what the pods run; one without INDEXING_BACKEND comes
+from a chart that had ray only. The pods are listed, not read from the
+Deployments' status, which drops a pod as soon as it is told to stop: a worker
+can go on for minutes after that. Any lane's worker counts, one the new values
+drop included. Only a change of backend lists them. helm template, --dry-run=client and Argo CD look
+nothing up, so there the steps in upgrading.md are all there is.
+*/}}
+{{- define "openrag-stack.validateBackendSwitch" -}}
+{{- $fullname := include "openrag-stack.fullname" . -}}
+{{- $live := lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-env" $fullname) -}}
+{{- if $live -}}
+{{- $from := dig "data" "INDEXING_BACKEND" "ray" $live -}}
+{{- $to := ternary "queue" "ray" (eq (include "openrag-stack.queueBackend" .) "true") -}}
+{{- if ne $from $to -}}
+{{- $running := list -}}
+{{- range $pod := (lookup "v1" "Pod" .Release.Namespace "").items | default list -}}
+{{- $labels := $pod.metadata.labels | default dict -}}
+{{- if and (eq (get $labels "app.kubernetes.io/instance") $fullname) (regexMatch "^(openrag|indexing-worker-.+)$" (get $labels "app.kubernetes.io/name")) (not (has (dig "status" "phase" "" $pod) (list "Succeeded" "Failed"))) -}}
+{{- $running = append $running $pod.metadata.name -}}
+{{- end -}}
+{{- end -}}
+{{- if $running -}}
+{{- fail (printf "This upgrade moves the release from indexing.backend %s to %s while its pods run (%s). The two must not run side by side: wait until no indexing task is active, scale these Deployments to 0, wait for their pods to be gone, then run the upgrade again. To stay on %s, set indexing.backend: %s. See \"indexing without Ray\" in docs/content/docs/documentation/upgrading.md." $from $to (join ", " $running) $from $from) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The queue's lanes this chart deploys a worker for, as JSON: the key under
+indexing.workers and the worker's --lane.
+*/}}
+{{- define "openrag-stack.workerLanes" -}}
+{{- list (dict "key" "cpu" "lane" "cpu") | toJson -}}
+{{- end }}
+
+{{/*
+The port a queue worker serves its /metrics on, behind METRICS_TOKEN like the
+API's. The container port, the PodMonitor and the NetworkPolicy follow it.
+*/}}
+{{- define "openrag-stack.workerMetricsPort" -}}9464{{- end }}
+
+{{/*
+Whether the queue workers get a PodMonitor. monitoring.bundled turns it on, as
+it does Ray's: without Ray, the ingestion series exist on the workers only.
+*/}}
+{{- define "openrag-stack.workerPodMonitor" -}}
+{{- if and (eq (include "openrag-stack.queueBackend" .) "true") (or .Values.indexing.workers.metrics.podMonitor.enabled .Values.monitoring.bundled) -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+A setting as the API reads it, or its default when unset or blank: a literal
+openrag.extraEnv entry, else the env Secret's when the chart renders it, else
+env.config's.
+
+Usage: {{ include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MAX_SIZE" "default" "20" "extraEnv" .Values.openrag.extraEnv) }}
+*/}}
+{{- define "openrag-stack.apiSetting" -}}
+{{- $values := .root.Values -}}
+{{- $raw := dig .key "" ($values.env.config | default dict) -}}
+{{- if and (not $values.env.existingSecret) (eq ($values.env.secretsProvider.type | default "values") "values") (hasKey ($values.env.secrets | default dict) .key) -}}
+{{- $raw = get $values.env.secrets .key -}}
+{{- end -}}
+{{- $key := .key -}}
+{{- range $entry := .extraEnv | default list -}}
+{{- if and (eq (toString $entry.name) $key) (hasKey $entry "value") -}}{{- $raw = $entry.value -}}{{- end -}}
+{{- end -}}
+{{- tpl (printf "%v" $raw) .root | trim | default .default -}}
+{{- end }}
+
+{{/*
+How many pods divide an inference budget at full scale (CONCURRENCY_LIMITER_PODS)
+with the queue: a Deployment's replicas plus the one more a rollout runs, a new
+API pod beside the old ones, or a replaced worker still finishing its jobs. The
+API and the workers each divide their own totals, so each gets its own count.
+*/}}
+{{- define "openrag-stack.queueApiPods" -}}
+{{- add (int .Values.openrag.replicas) 1 -}}
+{{- end }}
+
+{{- define "openrag-stack.queueWorkerPods" -}}
+{{- $pods := 0 -}}
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray -}}
+{{- $pods = add $pods (int (index $.Values.indexing.workers $lane.key).replicas) 1 -}}
+{{- end -}}
+{{- $pods -}}
+{{- end }}
+
+{{/*
+The shared volumes of the queue's pods that only one node, or one pod, can
+mount at a time, as "name (mode)", comma-separated. Empty when every pod can
+run on any node. The data volume counts while the workers mount it, or while
+the openrag pods do.
+
+Usage: {{ include "openrag-stack.queueOneNodeVolumes" (dict "root" . "pod" "worker") }}
+*/}}
+{{- define "openrag-stack.queueOneNodeVolumes" -}}
+{{- $volumes := list "venv" "modelWeights" -}}
+{{- if eq (include "openrag-stack.mountsDataVolume" .) "true" -}}{{- $volumes = append $volumes "data" -}}{{- end -}}
+{{- $found := list -}}
+{{- range $volume := $volumes -}}
+{{- $mode := include "openrag-stack.volumeAccessMode" (dict "root" $.root "volume" $volume) -}}
+{{- if ne $mode "ReadWriteMany" -}}{{- $found = append $found (printf "%s (%s)" $volume $mode) -}}{{- end -}}
+{{- end -}}
+{{- join ", " $found -}}
+{{- end }}
+
+{{/*
+The affinity of an openrag or worker pod. When they share a volume one node can
+mount at a time, they must run on the same node, or one of them would wait for
+the volume forever. Every pod of the group carries the same term and matches it
+itself: the first one scheduled may go anywhere, and the others, a replacement
+during a rollout included, follow it. Empty when there is nothing to render.
+
+Kubernetes looks for one pod that matches all the required podAffinity terms, so
+a term of the operator's own beside this one could never be met: refused.
+
+Usage: {{ include "openrag-stack.queueAffinity" (dict "root" . "path" "openrag" "affinity" .Values.openrag.affinity) }}
+*/}}
+{{- define "openrag-stack.queueAffinity" -}}
+{{- $affinity := deepCopy (.affinity | default dict) -}}
+{{- if eq (include "openrag-stack.queueBackend" .root) "true" -}}
+{{- $oneNode := include "openrag-stack.queueOneNodeVolumes" (dict "root" .root "pod" "worker") -}}
+{{- if $oneNode -}}
+{{- $podAffinity := $affinity.podAffinity | default dict -}}
+{{- if $podAffinity.requiredDuringSchedulingIgnoredDuringExecution -}}
+{{- fail (printf "%s.affinity sets a required podAffinity, but the API and the queue workers share volumes one node can mount at a time (%s), so the chart sets its own to keep them on one node. Use a nodeAffinity or a preferred podAffinity, or set persistence.accessMode to ReadWriteMany." .path $oneNode) -}}
+{{- end -}}
+{{- $names := list "openrag" -}}
+{{- range $lane := include "openrag-stack.workerLanes" .root | fromJsonArray -}}
+{{- $names = append $names (printf "indexing-worker-%s" $lane.lane) -}}
+{{- end -}}
+{{- $selector := dict
+  "matchLabels" (dict "app.kubernetes.io/instance" (include "openrag-stack.fullname" .root))
+  "matchExpressions" (list (dict "key" "app.kubernetes.io/name" "operator" "In" "values" $names)) -}}
+{{- $_ := set $podAffinity "requiredDuringSchedulingIgnoredDuringExecution" (list (dict "topologyKey" "kubernetes.io/hostname" "labelSelector" $selector)) -}}
+{{- $_ := set $affinity "podAffinity" $podAffinity -}}
+{{- end -}}
+{{- end -}}
+{{- if $affinity -}}{{- toYaml $affinity -}}{{- end -}}
+{{- end }}
+
+{{/*
+Fills the shared venv volume before a container of the queue backend starts.
+The image carries no dependencies: `uv run` installs them on the volume, and
+the API and the workers start together. Without a lock, they would write the
+same environment at once. The lock is on a volume, so it holds across nodes; a
+file system without locks gets a warning, not a pod that never starts. It is on
+the model weights volume, which all these pods mount: uv refuses to create an
+environment in a directory that already holds a file. The entrypoint runs the
+command under its umask, which keeps the files writable by any UID of group 0.
+The container's own env and mounts are passed on: uv may need its package index
+or CA bundle.
+
+Usage: {{ include "openrag-stack.syncVenvInitContainer" (dict "root" . "workload" .Values.openrag) }}
+*/}}
+{{- define "openrag-stack.syncVenvInitContainer" -}}
+- name: sync-venv
+  image: "{{ .root.Values.openrag.image.registry | default .root.Values.global.image.registry }}/{{ .root.Values.openrag.image.repository }}:{{ .root.Values.openrag.image.tag }}"
+  imagePullPolicy: {{ .root.Values.openrag.image.pullPolicy }}
+  securityContext:
+    {{- include "openrag-stack.mergeSecurityContext" (dict "component" (.root.Values.openrag.containerSecurityContext | default dict) "default" .root.Values.security.containerSecurityContext) | nindent 4 }}
+  args:
+    - sh
+    - -c
+    - |
+      exec 9>>/app/model_weights/.venv-sync.lock
+      flock 9 || echo "The model weights volume has no file locks: syncing the venv without one." >&2
+      exec uv sync --no-dev --inexact
+  resources:
+    {{- toYaml .workload.resources | nindent 4 }}
+  {{- with .workload.extraEnv }}
+  env:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  envFrom:
+    - configMapRef:
+        name: {{ include "openrag-stack.fullname" .root }}-env
+    - secretRef:
+        name: {{ include "openrag-stack.secretName" .root }}
+  volumeMounts:
+    - name: model-weights
+      mountPath: /app/model_weights
+    - name: venv
+      mountPath: /app/.venv
+    {{- with .workload.extraVolumeMounts }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+
+{{/*
+The env entries every pod of the queue gets. They repeat the ConfigMap's backend
+and fences because a container's own env wins over its envFrom: an env Secret
+the chart can't read (env.existingSecret, an external provider) could otherwise
+send the pods back to Ray. UV_NO_SYNC because the sync-venv init container has
+synced the shared venv: a container restarted on the old image during a rollout
+would sync it back, outside the lock, under the pods already on the new one.
+*/}}
+{{- define "openrag-stack.queueEnv" -}}
+- name: INDEXING_BACKEND
+  value: "queue"
+- name: FILE_FENCES
+  value: "postgres"
+- name: UV_NO_SYNC
+  value: "1"
+{{- end }}
+
+{{/*
+The backend on the pods of a chart on Ray, for the reason above: a blank or
+another INDEXING_BACKEND in an env Secret the chart can't read would put the API
+on the queue, the app's default, with no worker deployed. On the Ray pods too:
+with Ray Serve, the API runs there.
+*/}}
+{{- define "openrag-stack.rayBackendEnv" -}}
+- name: INDEXING_BACKEND
+  value: "ray"
+{{- end }}
+
+{{/*
+Refuse indexing settings the pods would not run with.
+
+- INDEXING_BACKEND set to something else than indexing.backend, in env.config,
+  env.secrets (when the chart renders that Secret) or openrag.extraEnv. The
+  chart picks what it deploys from indexing.backend, so the two must agree.
+
+With indexing.backend queue:
+- anything of Ray's: a RayCluster, Ray Serve, a RAY_ADDRESS, an external
+  cluster, the Ray dashboard's Ingress, the Ray PodMonitor. The API refuses the
+  first ones at startup; the others would point at nothing.
+- FILE_FENCES other than postgres, and the local Whisper loader, which both the
+  API and the workers refuse at startup.
+- no INDEXING_SECRETS_KEY, without which a worker does not start. Checked only
+  when the chart renders the Secret.
+- the settings the chart computes per pod, or renders for all of them, set in
+  an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
+- the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
+- a CPU lane without a pod, a worker concurrency below 1, and a Postgres pool
+  too small for it: each vector write holds a connection, and claims and
+  reports need another.
+- several workers on a volume one node can mount at a time, and any worker on
+  one that a single pod can.
+- more Postgres connections at full scale than the server accepts.
+*/}}
+{{- define "openrag-stack.validateIndexing" -}}
+{{- $backend := ternary "queue" "ray" (eq (include "openrag-stack.queueBackend" .) "true") -}}
+{{- $set := toString (include "openrag-stack.apiSetting" (dict "root" . "key" "INDEXING_BACKEND" "default" $backend "extraEnv" .Values.openrag.extraEnv)) -}}
+{{- if ne $set $backend -}}
+{{- fail (printf "INDEXING_BACKEND is %q in env.config, env.secrets or openrag.extraEnv, but indexing.backend is %q, which decides what the chart deploys. Remove INDEXING_BACKEND and set indexing.backend." $set $backend) -}}
+{{- end -}}
+{{- $config := .Values.env.config | default dict -}}
+{{- $chartSecret := and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
+{{- $secrets := ternary (.Values.env.secrets | default dict) (dict) $chartSecret -}}
+{{- if eq $backend "queue" -}}
+{{- range $setting, $on := dict
+  "ray.enabled" .Values.ray.enabled
+  "ray.externalCluster" .Values.ray.externalCluster
+  "ray.metrics.podMonitor.enabled" .Values.ray.metrics.podMonitor.enabled
+  "openrag.rayDashboard.ingress.enabled" .Values.openrag.rayDashboard.ingress.enabled
+  "env.config.ENABLE_RAY_SERVE" (eq (toString (dig "ENABLE_RAY_SERVE" "" $config)) "true")
+  "RAY_ADDRESS" (include "openrag-stack.rayAddress" .) -}}
+{{- if $on -}}
+{{- fail (printf "%s is set with indexing.backend queue, which runs without Ray. Unset it, or set indexing.backend to ray." $setting) -}}
+{{- end -}}
+{{- end -}}
+{{- $fences := include "openrag-stack.apiSetting" (dict "root" . "key" "FILE_FENCES" "default" "postgres") -}}
+{{- if ne $fences "postgres" -}}
+{{- fail (printf "FILE_FENCES is %q with indexing.backend queue: a queue job holds its file's fence in Postgres. Remove it from env.config or env.secrets; the chart sets postgres." $fences) -}}
+{{- end -}}
+{{- if eq (include "openrag-stack.apiSetting" (dict "root" . "key" "AUDIOLOADER" "default" "OpenAIAudioLoader")) "LocalWhisperLoader" -}}
+{{- fail "AUDIOLOADER is LocalWhisperLoader with indexing.backend queue: it transcribes on Ray. Remove it from env.config or env.secrets; the chart sets OpenAIAudioLoader, which uses the speech-to-text endpoint." -}}
+{{- end -}}
+{{- if and $chartSecret (not (trim (tpl (toString (dig "INDEXING_SECRETS_KEY" "" $secrets)) .))) -}}
+{{- fail "env.secrets.INDEXING_SECRETS_KEY must be set with indexing.backend queue: it encrypts the callback tokens stored with the jobs, and neither the API nor a worker starts without it. Generate one with: openssl rand -base64 32 | tr '+/' '-_'. To keep indexing on Ray, set indexing.backend to ray." -}}
+{{- end -}}
+{{- range $source, $keys := dict "env.config" (keys $config) "env.secrets" (keys $secrets) -}}
+{{- if has "CONCURRENCY_LIMITER_PODS" $keys -}}
+{{- fail (printf "%s sets CONCURRENCY_LIMITER_PODS, which the chart computes for the API and for the workers from their replicas. Remove it." $source) -}}
+{{- end -}}
+{{- end -}}
+{{- range $entry := .Values.openrag.extraEnv | default list -}}
+{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC") -}}
+{{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it; what they share goes in env.config or the env Secret." $entry.name) -}}
+{{- end -}}
+{{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
+{{- fail "openrag.extraEnv sets POSTGRES_POOL_MAX_SIZE from a valueFrom, which the chart can't read, so it can't check that the pods' connections fit indexing.postgres.maxConnections. Give it a literal value." -}}
+{{- end -}}
+{{- end -}}
+{{- $connections := mul (include "openrag-stack.queueApiPods" . | int) (include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MAX_SIZE" "default" "20" "extraEnv" .Values.openrag.extraEnv) | int) -}}
+{{- $detail := printf "%d for the API" $connections -}}
+{{- $workers := 0 -}}
+{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
+{{- if lt (int .Values.indexing.workers.shutdownGraceSeconds) 0 -}}
+{{- fail (printf "indexing.workers.shutdownGraceSeconds is %v; set 0 or more." .Values.indexing.workers.shutdownGraceSeconds) -}}
+{{- end -}}
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray -}}
+{{- $path := printf "indexing.workers.%s" $lane.key -}}
+{{- $worker := index $.Values.indexing.workers $lane.key -}}
+{{- if lt (int $worker.replicas) 1 -}}
+{{- fail (printf "%s.replicas is %v: with no worker on the lane, its files would wait forever. Set at least 1." $path $worker.replicas) -}}
+{{- end -}}
+{{- if lt (int $worker.concurrency) 1 -}}
+{{- fail (printf "%s.concurrency is %v; set at least 1." $path $worker.concurrency) -}}
+{{- end -}}
+{{- if le (int $worker.postgresPoolMaxSize) (int $worker.concurrency) -}}
+{{- fail (printf "%s.postgresPoolMaxSize is %v for %v jobs at once: each job's vector write holds a connection, and claims and reports need another. Set more than %s.concurrency." $path $worker.postgresPoolMaxSize $worker.concurrency $path) -}}
+{{- end -}}
+{{- range $entry := $worker.extraEnv | default list -}}
+{{- if has (toString $entry.name) $reserved -}}
+{{- fail (printf "%s.extraEnv sets %s, which the chart sets, or which the API and the workers must share. Remove it; what they share goes in env.config or the env Secret." $path $entry.name) -}}
+{{- end -}}
+{{- end -}}
+{{- $workers = add $workers (int $worker.replicas) -}}
+{{- $laneConnections := mul (add (int $worker.replicas) 1) (add (int $worker.postgresPoolMaxSize) 1) -}}
+{{- $connections = add $connections $laneConnections -}}
+{{- $detail = printf "%s, %d for the %s lane" $detail $laneConnections $lane.lane -}}
+{{- end -}}
+{{- $oneNode := include "openrag-stack.queueOneNodeVolumes" (dict "root" . "pod" "worker") -}}
+{{- if contains "ReadWriteOncePod" $oneNode -}}
+{{- fail (printf "indexing.backend queue runs the API and the workers in their own pods, but they share volumes a single pod can mount: %s. Set persistence.accessMode (or the volume's own accessMode) to ReadWriteMany; uploadStore.type s3 takes the workers off the data volume." $oneNode) -}}
+{{- end -}}
+{{- if and $oneNode (gt $workers 1) -}}
+{{- fail (printf "indexing.workers runs %d worker pods, but they share volumes one node can mount at a time: %s. Workers on other nodes could never start. Set persistence.accessMode (or the volume's own accessMode) to ReadWriteMany, or keep one worker; uploadStore.type s3 takes the workers off the data volume." $workers $oneNode) -}}
+{{- end -}}
+{{- $reservedConnections := int .Values.indexing.postgres.reservedConnections -}}
+{{- $needed := add $connections $reservedConnections -}}
+{{- if gt $needed (int .Values.indexing.postgres.maxConnections) -}}
+{{- fail (printf "At full scale the pods can open %d Postgres connections (%s, %d kept for others), but indexing.postgres.maxConnections is %v. Run fewer replicas, lower POSTGRES_POOL_MAX_SIZE (API) or postgresPoolMaxSize (workers), or raise max_connections on the server, then this value." $needed $detail $reservedConnections .Values.indexing.postgres.maxConnections) -}}
 {{- end -}}
 {{- end -}}
 {{- end }}

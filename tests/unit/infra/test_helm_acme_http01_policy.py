@@ -28,6 +28,8 @@ REQUIRED_SECRETS = [
     "minioCredentials.accessKey=unit-test-minio",
     "--set",
     "minioCredentials.secretKey=unit-test-minio-secret-0123",
+    "--set",
+    "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key",
 ]
 POLICY = "openrag-acme-http01-solver"
 SOLVER_LABELS = {"acme.cert-manager.io/http01-solver": "true"}

@@ -32,7 +32,7 @@ from core.embeddings import embedder_registry
 from core.llm import llm_registry
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.rerankers import reranker_registry
-from core.utils.exceptions import ConfigError
+from core.utils.exceptions import ConfigError, IndexingBackendNotChosenError
 from core.utils.logging import get_logger
 from core.vlm import vlm_registry
 from di.embedders import register_embedders
@@ -264,6 +264,7 @@ class ServiceContainer:
         """
         if self._catalog_store is not None:
             await self._initialize_step("initializing catalog store", self._catalog_store.initialize)
+            await self._initialize_step("checking the indexing backend", self._refuse_an_unasked_switch)
             await self._initialize_step(
                 "ensuring admin user",
                 lambda: self.user_repo.ensure_admin_user(os.getenv("AUTH_TOKEN")),
@@ -308,6 +309,21 @@ class ServiceContainer:
                 await self._report_unserved_queue_jobs()
         self._initialized = True
 
+    async def _refuse_an_unasked_switch(self) -> None:
+        """Stop a Ray deployment that would move to the queue only because the default changed (#1590).
+
+        Its unfinished Ray tasks would be failed, and its audio and its Marker or
+        Docling PDFs would wait for something it doesn't run. A missing
+        ``INDEXING_SECRETS_KEY`` doesn't catch it: ``gen_env.py`` adds one to an
+        existing ``.env``. Before anything else starts, the queue's sweeper above all.
+        """
+        from core.config.indexing_backend import queue_by_default
+
+        if self._settings is None or not queue_by_default(self._settings):
+            return
+        if await self.job_repo.has_ray_jobs():
+            raise IndexingBackendNotChosenError()
+
     async def _report_unserved_queue_jobs(self) -> None:
         """Log queued jobs a Ray backend will never run (a rollback from the queue).
 
@@ -344,6 +360,7 @@ class ServiceContainer:
         (``di.indexing_worker.worker_settings``).
         """
         await self._initialize_step("initializing catalog store", self.catalog_store.initialize)
+        await self._initialize_step("checking the indexing backend", self._refuse_an_unasked_switch)
         await self._initialize_step("loading model endpoints", self.model_endpoint_service.load_all)
         if self._queue_sweeper_task is None:
             self._start_queue_sweeper()
@@ -399,6 +416,10 @@ class ServiceContainer:
         logger.info(f"ServiceContainer.initialize: {label}")
         try:
             await operation()
+        except IndexingBackendNotChosenError:
+            # Not a failure: a refusal whose message says what to set. Whoever
+            # stops the process logs it, and a traceback here would bury it.
+            raise
         except Exception:
             logger.exception("ServiceContainer initialization step failed", step=label)
             raise

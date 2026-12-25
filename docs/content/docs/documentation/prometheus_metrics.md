@@ -244,7 +244,8 @@ it unresolved, so a unit test rejects such an export.
 - Counters reset when the API restarts; use `rate()` and `increase()` rather
   than raw values.
 - Vector-store metrics are not exposed yet. Indexing and worker-side
-  inference metrics are exported on Ray's metrics agent, which the chart
+  inference metrics are on the queue workers' own `/metrics`, or with
+  `INDEXING_BACKEND=ray` on Ray's metrics agent, which the chart
   scrapes through `ray.metrics.podMonitor` (off by default) and the Compose
   overlay through its `openrag-ray` job (see the
   [metrics reference](/openrag/documentation/metrics_reference/)).

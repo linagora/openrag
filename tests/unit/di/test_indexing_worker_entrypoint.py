@@ -180,11 +180,33 @@ def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("backend", "exits"), [("ray", True), ("queue", False)])
+async def test_exit_on_ray_leaves_a_ray_deployment_without_an_error(monkeypatch, backend, exits) -> None:
+    """Compose starts the worker whatever the backend: on ``ray`` it exits before any check, without a key too."""
+    from core.config.indexation import LoaderConfig
+    from core.config.root import Settings
+
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    container = MagicMock()
+    settings = Settings(loader=LoaderConfig(indexing_backend=backend))
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", container)
+
+    if exits:
+        await indexing_worker.main(["--lane", "cpu", "--exit-on-ray"])
+    else:
+        with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
+            await indexing_worker.main(["--lane", "cpu", "--exit-on-ray"])
+
+    container.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_main_checks_the_settings_before_it_builds_anything(monkeypatch) -> None:
     from core.config.root import Settings
 
     settings = Settings()
-    assert settings.loader.file_fences != "postgres"
+    settings = settings.model_copy(update={"loader": settings.loader.model_copy(update={"file_fences": "ray"})})
     container = MagicMock()
     monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
     monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
@@ -203,6 +225,7 @@ async def test_the_worker_startup_opens_the_store_loads_endpoints_and_starts_the
 
     container = ServiceContainer.__new__(ServiceContainer)
     calls: list[str] = []
+    container._settings = None
     container._catalog_store = SimpleNamespace(initialize=AsyncMock(side_effect=lambda: calls.append("store")))
     container._model_endpoint_service = SimpleNamespace(
         load_all=AsyncMock(side_effect=lambda: calls.append("endpoints"))

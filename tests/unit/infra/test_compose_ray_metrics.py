@@ -14,6 +14,7 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[3]
@@ -60,12 +61,44 @@ def _overlay_port() -> str:
     return next(iter(ports.values()))
 
 
-def _ray_job() -> dict:
+def _target_files(backend: str | None) -> dict[str, list[dict]]:
+    """The target files the overlay writes into the Prometheus container, by path, with *backend* in the env file."""
+    overlay = yaml.safe_load(OVERLAY.read_text(encoding="utf-8"))
+    files = {}
+    for mounted in overlay["services"]["prometheus"]["configs"]:
+        path = mounted["target"].replace("${INDEXING_BACKEND:-queue}", backend or "queue")
+        assert "$" not in path, path
+        if path.startswith("/etc/prometheus/targets/"):
+            files[path] = yaml.safe_load(overlay["configs"][mounted["source"]]["content"])
+    return files
+
+
+def _ray_jobs(backend: str | None) -> list[dict]:
+    """The scrape jobs that end up with Ray's metrics agent as a target."""
     jobs = yaml.safe_load(PROMETHEUS.read_text(encoding="utf-8"))["scrape_configs"]
-    targets = {f"openrag:{_overlay_port()}"}
-    matching = [job for job in jobs if any(targets & set(c["targets"]) for c in job.get("static_configs", []))]
-    assert len(matching) == 1, f"expected one scrape job on {targets}, found {len(matching)}"
+    target = f"openrag:{_overlay_port()}"
+    files = _target_files(backend)
+    found = []
+    for job in jobs:
+        groups = list(job.get("static_configs", []))
+        for discovery in job.get("file_sd_configs", []):
+            for path in discovery["files"]:
+                groups += files.get(path, [])
+        if any(target in group["targets"] for group in groups):
+            found.append(job)
+    return found
+
+
+def _ray_job() -> dict:
+    matching = _ray_jobs("ray")
+    assert len(matching) == 1, f"expected one scrape job on Ray's metrics agent, found {len(matching)}"
     return matching[0]
+
+
+@pytest.mark.parametrize("backend", [None, "", "queue"])
+def test_without_ray_its_metrics_agent_is_no_target(backend):
+    """Nothing listens on its port then: a target always down would keep OpenRagTargetDown firing (#1590)."""
+    assert _ray_jobs(backend) == []
 
 
 def test_embedded_ray_is_given_the_configured_metrics_port():

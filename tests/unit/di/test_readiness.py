@@ -12,7 +12,11 @@ from services.orchestrators.readiness_service import ReadinessService
 
 @pytest.mark.parametrize("reranker_enabled", [False, True])
 async def test_wiring_checks_core_dependencies_and_database_endpoint_discovery(monkeypatch, reranker_enabled):
-    settings = Settings(rdb={"password": "test"}, reranker={"provider": "infinity", "enabled": reranker_enabled})
+    settings = Settings(
+        rdb={"password": "test"},
+        reranker={"provider": "infinity", "enabled": reranker_enabled},
+        loader={"indexing_backend": "ray"},
+    )
     postgres = AsyncMock(side_effect=RuntimeError("database down"))
     milvus = AsyncMock(side_effect=RuntimeError("Milvus down"))
     discovery = AsyncMock(return_value=ModelEndpointDiscovery())
@@ -61,30 +65,37 @@ def test_wiring_gates_on_the_embedder_only_when_the_env_opts_in(monkeypatch, tmp
         _require_settings=lambda: settings,
         catalog_store=SimpleNamespace(check_health=AsyncMock()),
         vector_store=SimpleNamespace(check_health=AsyncMock()),
+        job_repo=SimpleNamespace(check_queue_readable=AsyncMock()),
         model_endpoint_repo=SimpleNamespace(discover_readiness_targets=AsyncMock()),
     )
 
     assert create_readiness_service(container).requires_embedder is expected
 
 
-async def test_wiring_includes_stt_default_only_for_remote_audio_loader(monkeypatch):
-    settings = Settings(
-        rdb={"password": "test"},
-        reranker={"provider": "infinity", "enabled": False},
-        loader={"file_loaders": {"wav": "OpenAIAudioLoader"}},
-    )
+@pytest.mark.parametrize(
+    ("loader", "kinds"),
+    [
+        ({"indexing_backend": "ray", "file_loaders": {"wav": "OpenAIAudioLoader"}}, ("stt",)),
+        ({"indexing_backend": "ray"}, ()),
+        # The queue's default audio loader (#1590).
+        ({}, ("stt",)),
+    ],
+)
+async def test_wiring_includes_stt_default_only_for_remote_audio_loader(monkeypatch, loader, kinds):
+    settings = Settings(rdb={"password": "test"}, reranker={"provider": "infinity", "enabled": False}, loader=loader)
     discovery = AsyncMock(return_value=ModelEndpointDiscovery())
     monkeypatch.setattr("di.readiness._check_ray", AsyncMock())
     container = SimpleNamespace(
         _require_settings=lambda: settings,
         catalog_store=SimpleNamespace(check_health=AsyncMock()),
         vector_store=SimpleNamespace(check_health=AsyncMock()),
+        job_repo=SimpleNamespace(check_queue_readable=AsyncMock()),
         model_endpoint_repo=SimpleNamespace(discover_readiness_targets=discovery),
     )
 
     await create_readiness_service(container).snapshot()
 
-    discovery.assert_awaited_once_with(default_model_kinds=("embedder", "llm", "vlm", "stt"))
+    discovery.assert_awaited_once_with(default_model_kinds=("embedder", "llm", "vlm", *kinds))
 
 
 async def test_ray_probe_requires_a_successful_actor_call(monkeypatch):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from .base import ConfigMixin
 
@@ -81,6 +81,13 @@ class LocalWhisperConfig(ConfigMixin):
 # ---------------------------------------------------------------------------
 
 
+#: The loader of an audio format left unset. The local Whisper loader
+#: transcribes in a Ray actor, so without Ray audio goes to a speech-to-text
+#: endpoint (#1590).
+DEFAULT_AUDIO_LOADERS = {"ray": "LocalWhisperLoader", "queue": "OpenAIAudioLoader"}
+AUDIO_FORMATS = ("wav", "mp3", "flac", "ogg", "aac", "flv", "wma", "mp4")
+
+
 class FileLoadersConfig(ConfigMixin):
     txt: str = "TextLoader"
     pdf: str = "PyMuPDFLoader"
@@ -97,14 +104,15 @@ class FileLoadersConfig(ConfigMixin):
     jpeg: str = "ImageLoader"
     jpg: str = "ImageLoader"
     svg: str = "ImageLoader"
-    wav: str = "LocalWhisperLoader"
-    mp3: str = "LocalWhisperLoader"
-    flac: str = "LocalWhisperLoader"
-    ogg: str = "LocalWhisperLoader"
-    aac: str = "LocalWhisperLoader"
-    flv: str = "LocalWhisperLoader"
-    wma: str = "LocalWhisperLoader"
-    mp4: str = "LocalWhisperLoader"
+    # AUDIO_FORMATS. Unset, LoaderConfig fills in the indexing backend's default.
+    wav: str | None = None
+    mp3: str | None = None
+    flac: str | None = None
+    ogg: str | None = None
+    aac: str | None = None
+    flv: str | None = None
+    wma: str | None = None
+    mp4: str | None = None
     md: str = "MarkdownLoader"
 
 
@@ -207,15 +215,17 @@ class LoaderConfig(ConfigMixin):
     # embedding, and storage. The upload hash is calculated while streaming the
     # file to disk, so this does not add a second read for HTTP uploads.
     content_deduplication_enabled: bool = True
-    # Where the per-file fences live (#1430). ``ray``: the TaskStateManager
-    # fences only, as before. ``postgres``: a Postgres fence too, which also
-    # covers a replace and refuses a catalog write whose fence was taken.
-    file_fences: Literal["ray", "postgres"] = "ray"
-    # Which runtime indexes files (#1582, #1598). ``ray``: the Ray worker
-    # actors, as before. ``queue``: jobs in Postgres run by queue workers, and
-    # no process starts or joins Ray (#1602). Read once at startup: changing it
-    # is a full restart. Checked by ``core.config.indexing_backend``.
-    indexing_backend: Literal["ray", "queue"] = "ray"
+    # Where the per-file fences live (#1430). ``postgres``: a fence in Postgres,
+    # which also covers a replace, refuses a catalog write whose fence was taken,
+    # and lets an upload be deleted with its file. ``ray``: the TaskStateManager
+    # fences only, as before it became the default (#1581).
+    file_fences: Literal["ray", "postgres"] = "postgres"
+    # Which runtime indexes files (#1582, #1598). ``queue``: jobs in Postgres run
+    # by queue workers, and no process starts or joins Ray (#1602). ``ray``: the
+    # Ray worker actors, as before ``queue`` became the default (#1590). Read
+    # once at startup: changing it is a full restart. Checked by
+    # ``core.config.indexing_backend``.
+    indexing_backend: Literal["ray", "queue"] = "queue"
     mimetypes: MimetypesConfig = Field(default_factory=MimetypesConfig)
     local_whisper: LocalWhisperConfig = Field(default_factory=LocalWhisperConfig)
     file_loaders: FileLoadersConfig = Field(default_factory=FileLoadersConfig)
@@ -287,6 +297,15 @@ class LoaderConfig(ConfigMixin):
     docling_chunk_size: int = 0
     docling_parse_memory_limit_mb: int = Field(default=0, ge=0)
     docling_max_tasks_per_child: int = Field(default=20, ge=1)
+
+    @model_validator(mode="after")
+    def _fill_audio_loaders(self) -> LoaderConfig:
+        default = DEFAULT_AUDIO_LOADERS[self.indexing_backend]
+        unset = {ext: default for ext in AUDIO_FORMATS if getattr(self.file_loaders, ext) is None}
+        if unset:
+            # Frozen: set the way pydantic itself does, on this new object only.
+            object.__setattr__(self, "file_loaders", self.file_loaders.model_copy(update=unset))
+        return self
 
     @field_validator("csv_delimiter")
     @classmethod

@@ -139,6 +139,9 @@ REQUIRED_SECRETS = [
     "minioCredentials.accessKey=unit-test-minio",
     "--set",
     "minioCredentials.secretKey=unit-test-minio-secret-0123",
+    "--set",
+    # The queue, the default, has its own suite: test_helm_indexing_workers.py.
+    "indexing.backend=ray",
 ]
 POSTGRES_SUPERUSER = ["--set", "postgresql.auth.postgresPassword=unit-test-superuser-0123"]
 METRICS_FROM = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]

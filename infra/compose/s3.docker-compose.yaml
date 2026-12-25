@@ -43,7 +43,7 @@ services:
     <<: *s3_api
   openrag-cpu:
     <<: *s3_api
-  # The queue worker (profile `queue`) reads the uploads the API stores: the
+  # The queue worker reads the uploads the API stores: the
   # same store, and the same wait for the bucket.
   indexing-worker-cpu:
     <<: *s3_api

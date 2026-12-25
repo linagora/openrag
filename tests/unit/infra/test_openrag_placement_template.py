@@ -13,6 +13,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CHART_DIR = ROOT / "infra" / "charts" / "openrag-stack"
 HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
+#: The embedded Ray; the queue's placement is in test_helm_indexing_workers.py.
+RAY = ("--set", "indexing.backend=ray")
+#: Always there on Ray: the pod must not take its backend from a Secret the chart can't read.
+_BACKEND = {"name": "INDEXING_BACKEND", "value": "ray"}
+
 requires_helm = pytest.mark.skipif(HELM is None, reason="Helm is not installed")
 
 
@@ -30,7 +35,7 @@ def _isolated_chart(tmp_path: Path) -> Path:
 
 def _pod_spec(tmp_path: Path, values: dict | None = None, *args: str) -> dict:
     assert HELM is not None
-    command = [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+    command = [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
     if values is not None:
         values_file = tmp_path / "values.yaml"
         values_file.write_text(yaml.safe_dump(values), encoding="utf-8")
@@ -50,7 +55,10 @@ def test_defaults_set_no_placement(tmp_path: Path) -> None:
     for key in ("nodeSelector", "tolerations", "affinity", "runtimeClassName"):
         assert key not in spec
     # Embedded Ray is the default, and pins its metrics port.
-    assert [entry["name"] for entry in spec["containers"][0]["env"]] == ["RAY_METRICS_EXPORT_PORT"]
+    assert [entry["name"] for entry in spec["containers"][0]["env"]] == [
+        "INDEXING_BACKEND",
+        "RAY_METRICS_EXPORT_PORT",
+    ]
     assert spec["containers"][0]["resources"]["requests"]["nvidia.com/gpu"] == 1
 
 
@@ -112,6 +120,7 @@ def test_extra_env_follows_the_embedded_ray_metrics_port(tmp_path: Path) -> None
     spec = _pod_spec(tmp_path, {"openrag": {"extraEnv": [{"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}]}})
 
     assert [entry["name"] for entry in spec["containers"][0]["env"]] == [
+        "INDEXING_BACKEND",
         "RAY_METRICS_EXPORT_PORT",
         "NVIDIA_VISIBLE_DEVICES",
     ]
@@ -128,14 +137,14 @@ def test_extra_env_alone_without_embedded_ray(tmp_path: Path) -> None:
         "env.config.RAY_ADDRESS=ray://head:10001",
     )
 
-    assert spec["containers"][0]["env"] == [{"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}]
+    assert spec["containers"][0]["env"] == [_BACKEND, {"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}]
 
 
 @requires_helm
-def test_no_env_without_embedded_ray_or_extra_env(tmp_path: Path) -> None:
+def test_only_the_backend_without_embedded_ray_or_extra_env(tmp_path: Path) -> None:
     spec = _pod_spec(tmp_path, None, "--set", "env.config.RAY_ADDRESS=ray://head:10001")
 
-    assert "env" not in spec["containers"][0]
+    assert spec["containers"][0]["env"] == [_BACKEND]
 
 
 @requires_helm
@@ -149,7 +158,7 @@ def test_extra_env_cannot_move_the_embedded_ray_metrics_port(tmp_path: Path) -> 
         encoding="utf-8",
     )
     result = subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
         + ["-f", str(values_file)],
         check=False,
         capture_output=True,
@@ -167,7 +176,7 @@ def test_extra_env_refuses_what_the_chart_reads_from_env_config(tmp_path: Path, 
     values_file = tmp_path / "values.yaml"
     values_file.write_text(yaml.safe_dump({"openrag": {"extraEnv": [{"name": name, "value": "x"}]}}), encoding="utf-8")
     result = subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
         + ["-f", str(values_file)],
         check=False,
         capture_output=True,
@@ -194,7 +203,7 @@ def test_extra_env_refuses_auto_create_db(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     result = subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
         + ["-f", str(values_file)],
         check=False,
         capture_output=True,
@@ -215,4 +224,4 @@ def test_extra_env_may_set_the_metrics_port_without_embedded_ray(tmp_path: Path)
         "env.config.RAY_ADDRESS=ray://head:10001",
     )
 
-    assert spec["containers"][0]["env"] == [{"name": "RAY_METRICS_EXPORT_PORT", "value": "9999"}]
+    assert spec["containers"][0]["env"] == [_BACKEND, {"name": "RAY_METRICS_EXPORT_PORT", "value": "9999"}]

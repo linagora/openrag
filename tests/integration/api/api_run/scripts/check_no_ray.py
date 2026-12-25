@@ -1,7 +1,7 @@
 """Fail if the API tests' stack runs a Ray process or listens on a port that isn't ours.
 
-Run by the api-tests-queue-backend job once its suite has passed (#1602): with
-``INDEXING_BACKEND=queue`` the API and the queue worker each listen on one port,
+Run by the api-tests job once its suite has passed (#1602): with the default
+``INDEXING_BACKEND``, ``queue``, the API and the queue worker each listen on one port,
 so any other one, whatever its number, is a server nobody meant to start.
 """
 
@@ -53,7 +53,7 @@ def problems(service: str, top: str, proc_net_tcp: str) -> list[str]:
 
 
 def _compose(*args: str) -> str:
-    command = ["docker", "compose", "-f", str(COMPOSE_FILE), "--profile", "queue", *args]
+    command = ["docker", "compose", "-f", str(COMPOSE_FILE), *args]
     return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
