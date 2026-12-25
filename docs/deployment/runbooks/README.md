@@ -59,14 +59,15 @@ The rules read three scrape targets. A process exports a series on one of them o
 
 - **API `/metrics`** (`prometheus_client`): `openrag_ingest_tasks`, the queue's `openrag_jobs_*` gauges, the HTTP metrics,
   `openrag_retrieval_orphan_chunks_dropped_total`, and — on the plain uvicorn API only —
-  the API's own inference calls and breaker states.
+  the API's own inference calls and breaker states. With the queue, also
+  `openrag_ingest_documents_total` for the jobs the API ends itself.
 - **Ray's metrics agent** (`ray.util.metrics`, `core/observability/ray_metrics.py`):
   `openrag_ingest_documents_total`, `openrag_ingest_last_parse_completion_timestamp_seconds`,
   and every inference call and breaker state recorded inside a Ray actor — the indexing
   workers, and under Ray Serve the API replicas too (`core/observability/inference_metrics.py`).
 - **The queue workers' `/metrics`** (`python -m di.indexing_worker`, port 9464 by default): without
   Ray, the ingestion series above and the workers' own inference calls. The Compose overlay
-  scrapes it (`openrag-indexing-worker`).
+  scrapes it (`openrag-indexing-worker`), and so does the chart's worker `PodMonitor`.
 
 A series nobody scrapes is absent, and an absent series never breaches a threshold, so
 the alerts that depend on it stay silent **without anything saying so** —
@@ -78,6 +79,7 @@ that were never configured.
 | **Helm, `ray.enabled=false`** (default: Ray embedded in the API pod) | The Ray agent, unless `ray.metrics.podMonitor.enabled=true` or `monitoring.bundled` (both default `false`). The chart pins the embedded agent to port 8090 (`RAY_METRICS_EXPORT_PORT`), and the `PodMonitor` then selects the API pod. With `RAY_ADDRESS` set (or `ray.externalCluster: true`, when it comes from a secret the chart cannot read), the API attaches to an external cluster instead, and that cluster must be scraped where it runs. | Without the PodMonitor: `OpenRagIngestStalled`, `OpenRagIngestFailureRate`. `OpenRagInferenceProviderDown` and `OpenRagCircuitBreakerOpen` see only the API's calls (chat, query embedding), never indexing's. |
 | **Helm, `ray.enabled=true`, uvicorn API** | The Ray agent, unless `ray.metrics.podMonitor.enabled=true` or `monitoring.bundled`. | Without the PodMonitor, as the row above. |
 | **Helm, Ray Serve** (`ray.enabled=true` + `ENABLE_RAY_SERVE=true`, e.g. `values-linagora.yaml`) | The API's `/metrics`: the chart renders no API `ServiceMonitor` under Ray Serve (`monitoring.bundled` skips it; enabling it explicitly fails the render), since each replica keeps its own registry behind one proxy. The Ray agent too, unless `ray.metrics.podMonitor.enabled=true` or `monitoring.bundled`. | `OpenRagBacklogGrowing` and `OpenRagIngestStalled` (both read `openrag_ingest_tasks`), `OpenRagJobsWaitingOnDependency` and `OpenRagCommittedJobsUnfinished` (the queue's gauges), `OpenRagCatalogDriftDetected`, and `OpenRagTargetDown` for the API (there is no API target to be down). Without the PodMonitor, also `OpenRagIngestFailureRate`, `OpenRagInferenceProviderDown` and `OpenRagCircuitBreakerOpen` — nothing is scraped at all. |
+| **Helm, `indexing.backend: queue`** (no Ray) | The queue workers, unless `indexing.workers.metrics.podMonitor.enabled=true` or `monitoring.bundled` (both default `false`). | Without the PodMonitor: `OpenRagIngestStalled`. `OpenRagIngestFailureRate` can fire, but on partial data: it sees only the jobs an API pod ends itself, such as one whose worker kept dying, not what the workers complete or fail. Don't read its percentage as the failure rate. `OpenRagInferenceProviderDown` and `OpenRagCircuitBreakerOpen` see only the API's calls. |
 | **Compose** | The Ray agent, unless the monitoring overlay (`monitoring.docker-compose.yaml`) is used: it pins `RAY_METRICS_EXPORT_PORT` so the `openrag-ray` scrape job can reach it. Ray otherwise picks a random port. | Without the overlay's pinned port, as the first row. |
 
 Even where the Ray agent is scraped, `OpenRagIngestStalled` has one more blind window.

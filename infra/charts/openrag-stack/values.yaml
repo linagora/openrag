@@ -30,11 +30,12 @@ networkPolicy:
   externalPorts:
     - 8080  # openrag API/UI & admin-ui
     # - 8265  # ray dashboard - Security issue, the ray dashboard is not protected by any auth, so it should not be exposed to the public internet.
-  # Peers allowed to scrape the datastore exporters: Ray (8090), Postgres (9187)
-  # and Milvus (9091). Pods in this namespace already can; a Prometheus in
-  # another one cannot until it is listed here, and its targets report
+  # Peers allowed to scrape the metrics ports: Ray (8090), the queue workers
+  # (9464), Postgres (9187) and Milvus (9091). Pods in this namespace already
+  # can; a Prometheus in another one cannot until it is listed here, and its
+  # targets report
   # `up == 0`. Each port opens only on the pods that export it, and only to
-  # these peers — never through externalPorts: none of the three
+  # these peers — never through externalPorts: only the workers' port
   # authenticates, and Milvus's 9091 also serves /debug/pprof. Standard
   # NetworkPolicyPeer entries, e.g.
   #   - namespaceSelector:
@@ -388,6 +389,141 @@ uploadStore:
     # false once both are behind you, and no pod mounts the volume. The claim
     # itself stays (helm.sh/resource-policy: keep).
     mountDataVolume: true
+
+# === What runs the indexing ===
+# ray: the Ray actors, in the openrag pod or a RayCluster (the ray section).
+# queue: jobs in Postgres, run by the worker Deployments below, without Ray.
+# The chart then renders no RayCluster and no RAY_* variable, and refuses the
+# settings that belong to Ray.
+# With queue, env.secrets.INDEXING_SECRETS_KEY is required, and the openrag pod
+# parses nothing, so the chart leaves GPUs (nvidia.com/*) out of its resources:
+# see kubernetes.md, "Indexing without Ray".
+# To change the backend of a running release, scale the openrag Deployment to 0
+# first: see upgrading.md, "indexing without Ray".
+indexing:
+  backend: ray
+  # Checked at render: every pool at full scale, one rollout included, must fit the
+  # server. A rollout can run every old pod beside every new one, API or worker, so
+  # each replica counts twice; a second rollout before the old pods exit can add
+  # more. The chart can't read an external server's limit, nor a change to the
+  # bundled one's.
+  postgres:
+    # The server's max_connections; 100 is PostgreSQL's default.
+    maxConnections: 100
+    # Left to everything else: superuser sessions, an exporter, a migration.
+    reservedConnections: 10
+  workers:
+    # How long running jobs get to finish when a pod stops; the rest go back to
+    # the queue. terminationGracePeriodSeconds follows it.
+    shutdownGraceSeconds: 25
+    metrics:
+      # Prometheus Operator discovery of each worker's GET /metrics (port 9464);
+      # needs the monitoring.coreos.com CRDs. Without it the ingestion alerts miss
+      # what the workers finish: docs/deployment/runbooks/README.md.
+      # monitoring.bundled turns it on, with the bearer.
+      podMonitor:
+        enabled: false
+        # e.g. release: kube-prometheus-stack — see ray.metrics.podMonitor.labels.
+        labels: {}
+        interval: 30s
+        scrapeTimeout: 10s
+        # Send METRICS_TOKEN from the env Secret: like the API's, the route
+        # answers 403 without it unless METRICS_ALLOW_UNAUTHENTICATED is on.
+        bearerTokenFromSecret: false
+    # The workers run the openrag image with its serviceAccountName and security
+    # contexts. openrag.extraEnv and its volumes are the API's alone: repeat
+    # here what the workers need too.
+    #
+    # The cpu lane: every file but the PDFs parsed by the local Marker or Docling.
+    cpu:
+      # At least 1. More than 1 needs ReadWriteMany for the venv and the model
+      # weights, and for the uploads unless uploadStore.type is s3.
+      replicas: 1
+      # Jobs one pod runs at once.
+      concurrency: 4
+      # Postgres connections one pod opens, plus one for its heartbeat. More
+      # than concurrency.
+      postgresPoolMaxSize: 8
+      resources:
+        requests:
+          cpu: "2"
+          memory: "8Gi"
+        limits:
+          cpu: "4"
+          memory: "8Gi"
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
+      # Unset, the workers run under openrag.runtimeClassName, so files are
+      # parsed in the same sandbox as before. Set another class, or "" for the
+      # cluster's default, e.g. when the API's is nvidia.
+      runtimeClassName:
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
+    # The gpu-marker lane: the PDFs Marker parses, because PDFLOADER is
+    # MarkerLoader or a preset asks for it, and with that PDFLOADER every email.
+    # With no replica, the chart refuses that PDFLOADER, and a preset's PDFs wait.
+    # The worker loads Marker's models before its first job.
+    gpuMarker:
+      # 0 deploys no worker. With one, the lane's pod and the cpu lane's make two
+      # workers: the chart then wants the shared volumes ReadWriteMany, even on
+      # one node, as for cpu.replicas.
+      replicas: 0
+      # One pod runs MARKER_MAX_PROCESSES jobs at once (env.config, 4 in this
+      # chart): there is no concurrency here. The chart refuses a pool that isn't
+      # larger, because each job's vector write holds a connection (#1667). #1724
+      # stops that, and the rule goes with it.
+      postgresPoolMaxSize: 6
+      # A starting point, not a measurement. The memory covers one process per
+      # job and shmSize.
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+        limits:
+          cpu: "8"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+      # /dev/shm, in memory: the parser's child processes share data through it,
+      # and the container runtime's default is 64 MiB. "" keeps that default.
+      shmSize: "4Gi"
+      nodeSelector: {}
+      # e.g. - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      tolerations: []
+      affinity: {}
+      # As for cpu. Set nvidia when the cluster's default runtime isn't the GPU one.
+      runtimeClassName:
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
+    # The gpu-docling lane: the same for Docling (PDFLOADER DoclingLoader), with
+    # the same settings. One pod runs DOCLING_MAX_TASKS_PER_WORKER jobs at once (2
+    # by default), and each of its processes loads its own models.
+    gpuDocling:
+      replicas: 0
+      postgresPoolMaxSize: 6
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+        limits:
+          cpu: "8"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+      shmSize: "4Gi"
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
+      runtimeClassName:
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
 
 # === Shared security defaults ===
 # Pod Security Standards "restricted" baseline, merged into each workload's
@@ -1436,6 +1572,9 @@ env:
     AUTH_TOKEN: "" # API KEY for OpenRAG
     METRICS_TOKEN: "" # Bearer for Prometheus on GET /metrics; empty = 403 unless METRICS_ALLOW_UNAUTHENTICATED
     HF_TOKEN: "" # HuggingFace token
+    # Required with indexing.backend queue: comma-separated Fernet keys, the current
+    # one first. Generate one with: openssl rand -base64 32 | tr '+/' '-_'
+    # INDEXING_SECRETS_KEY: ""
     RERANKER_API_KEY: "EMPTY"  # Set when using an external reranker that requires authentication
 
 # Arbitrary additional Kubernetes objects rendered at install time.

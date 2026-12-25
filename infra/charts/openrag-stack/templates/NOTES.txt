@@ -70,7 +70,56 @@ them: run it before switching (docs/documentation/upgrading.md, "where uploaded 
 stored").
 {{- end }}
 
-{{- if and .Values.monitoring.bundled (not .Values.ray.enabled) (ne (include "openrag-stack.embeddedRay" .) "true") }}
+{{- $queue := eq (include "openrag-stack.queueBackend" .) "true" }}
+{{- if $queue }}
+
+Indexing
+--------
+The Postgres queue, without Ray (indexing.backend queue):
+{{- $readsSecret := and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") }}
+{{- $pdfLoader := include "openrag-stack.apiSetting" (dict "root" . "key" "PDFLOADER" "default" "PyMuPDFLoader") }}
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray }}
+  {{ $lane.lane }} lane: {{ (index $.Values.indexing.workers $lane.key).replicas }} pod(s) of {{ include "openrag-stack.workerJobs" (dict "root" $ "lane" $lane) }} jobs, Deployment {{ include "openrag-stack.fullname" $ }}-indexing-worker-{{ $lane.lane }}
+{{- if and $lane.slots $readsSecret (ne $pdfLoader $lane.loader) }}
+    PDFLOADER is {{ $pdfLoader }}, so only the PDFs whose preset picks this lane's parser go there.
+    Its pods keep their GPU and load their models all the same.
+{{- end }}
+{{- end }}
+{{- range $lane := include "openrag-stack.queueLanes" . | fromJsonArray }}
+{{- if and $lane.slots (lt (int (dig $lane.key "replicas" 0 $.Values.indexing.workers)) 1) }}
+  {{ $lane.lane }} lane: no worker. A PDF whose preset picks its parser waits, with no error,
+  until indexing.workers.{{ $lane.key }}.replicas is at least 1.
+{{- if not $readsSecret }}
+  So do every PDF and email if your env Secret, which the chart can't read, sets
+  PDFLOADER to {{ $lane.loader }}.
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Each Deployment divides its own values, its extraEnv included. The API takes
+   VLM permits as well: extractText captions images. */}}
+{{- $apiEnv := .Values.openrag.extraEnv }}
+{{- $apiPods := include "openrag-stack.queueApiPods" . | int }}
+{{- $workerPods := include "openrag-stack.queueWorkerPods" . | int }}
+{{- $budgets := list
+  (list "LLM_SEMAPHORE" (include "openrag-stack.apiSetting" (dict "root" . "key" "LLM_SEMAPHORE" "default" "10" "extraEnv" $apiEnv)) $apiPods "API")
+  (list "VLM_SEMAPHORE" (include "openrag-stack.apiSetting" (dict "root" . "key" "VLM_SEMAPHORE" "default" "10" "extraEnv" $apiEnv)) $apiPods "API") }}
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray }}
+{{- $env := (index $.Values.indexing.workers $lane.key).extraEnv }}
+{{- $llm := include "openrag-stack.apiSetting" (dict "root" $ "key" "LLM_SEMAPHORE" "default" "10" "extraEnv" $env) }}
+{{- $budgets = concat $budgets (list
+  (list "LLM_INDEXING_CONCURRENCY" (include "openrag-stack.apiSetting" (dict "root" $ "key" "LLM_INDEXING_CONCURRENCY" "default" $llm "extraEnv" $env)) $workerPods "worker")
+  (list "VLM_SEMAPHORE" (include "openrag-stack.apiSetting" (dict "root" $ "key" "VLM_SEMAPHORE" "default" "10" "extraEnv" $env)) $workerPods "worker")
+  (list "EMBEDDER_GLOBAL_CONCURRENCY" (include "openrag-stack.apiSetting" (dict "root" $ "key" "EMBEDDER_GLOBAL_CONCURRENCY" "default" "" "extraEnv" $env)) $workerPods "worker")) }}
+{{- end }}
+{{- range $budget := $budgets | uniq }}
+{{- if and (index $budget 1) (lt (int (index $budget 1)) (index $budget 2)) }}
+⚠  {{ index $budget 0 }} is {{ index $budget 1 }} for {{ index $budget 2 }} {{ index $budget 3 }} pods during a rollout: each still takes 1,
+   so the endpoint can see {{ index $budget 2 }} calls at once.
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- if and .Values.monitoring.bundled (not $queue) (not .Values.ray.enabled) (ne (include "openrag-stack.embeddedRay" .) "true") }}
 
 ⚠  The API attaches to an external Ray cluster (RAY_ADDRESS), so the bundled
    Prometheus scrapes no Ray metrics: the ingestion alerts and the worker-side
@@ -87,6 +136,9 @@ stored").
 {{- $monitors := dict }}
 {{- if .Values.ray.metrics.podMonitor.enabled }}
 {{- $_ := set $monitors "ray.metrics.podMonitor.labels" .Values.ray.metrics.podMonitor.labels }}
+{{- end }}
+{{- if and $queue .Values.indexing.workers.metrics.podMonitor.enabled }}
+{{- $_ := set $monitors "indexing.workers.metrics.podMonitor.labels" .Values.indexing.workers.metrics.podMonitor.labels }}
 {{- end }}
 {{- if and .Values.postgresql.enabled .Values.postgresql.metrics.serviceMonitor.enabled }}
 {{- $_ := set $monitors "postgresql.metrics.serviceMonitor.labels" .Values.postgresql.metrics.serviceMonitor.labels }}

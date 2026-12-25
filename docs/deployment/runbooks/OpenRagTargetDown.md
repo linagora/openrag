@@ -29,6 +29,8 @@ worker-side inference) — the Compose `openrag-ray` job (`ray` in a Prometheus 
 from 2.2.x or earlier), or one of the chart's two Ray PodMonitors:
 `<namespace>/<fullname>-raycluster` with `ray.enabled=true`, or
 `<namespace>/<fullname>-openrag-ray` for the Ray embedded in the openrag pod otherwise.
+Without Ray, the queue workers export those series: the Compose `openrag-indexing-worker`
+job, or the chart's `<namespace>/<fullname>-indexing-worker-<lane>` PodMonitor.
 The `job` label says which.
 
 The datastore exporters (`<release>-postgresql-metrics`, `<release>-milvus*`) are
@@ -65,11 +67,14 @@ kubectl -n <ns> get pods -l ray.io/cluster=openrag-raycluster
 # The embedded Ray (job <ns>/openrag-openrag-ray) runs inside the API pods above; its
 # port is ray-metrics (8090). Does the API attach to another cluster instead?
 kubectl -n <ns> exec deploy/openrag-openrag -- printenv RAY_ADDRESS
+# A queue worker (job <ns>/openrag-indexing-worker-<lane>); <lane> is cpu, gpu-marker or
+# gpu-docling. It serves /metrics on port 9464.
+kubectl -n <ns> get pods -l app.kubernetes.io/name=indexing-worker-<lane>,app.kubernetes.io/instance=openrag
 kubectl -n <ns> logs <pod> --tail=100
 ```
 
 On Compose, `docker compose ps openrag` — the `openrag-ray` job scrapes the same container on
-port 8091.
+port 8091. For the `openrag-indexing-worker` job, `docker compose ps indexing-worker-cpu`.
 
 ## Likely causes, most common first
 
