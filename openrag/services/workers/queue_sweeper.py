@@ -115,11 +115,14 @@ class QueueSweeper:
             record_document_terminal(DocumentStatus.CANCELLED.value)
         if self._vector_store is not None and result.lock_acquired and (self._removal is None or self._removal.done()):
             self._removal = asyncio.create_task(self.remove_pending_vectors(), name="queue-vector-removal")
-        if result.lock_acquired and (result.reclaimed or result.sent_solo or result.poisoned or result.cancelled):
+        if result.lock_acquired and (
+            result.reclaimed or result.sent_solo or result.unstarted or result.poisoned or result.cancelled
+        ):
             logger.info(
                 "Queue sweeper reclaimed expired leases",
                 reclaimed=result.reclaimed,
                 sent_solo=result.sent_solo,
+                unstarted=result.unstarted,
                 poisoned=len(result.poisoned),
                 cancelled=result.cancelled,
             )

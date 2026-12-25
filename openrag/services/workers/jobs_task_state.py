@@ -43,8 +43,9 @@ class JobsTaskState(TaskStatePort):
     and a stale attempt's report changes nothing:
 
     - ``start``: the claim already made the job ``SERIALIZING``. A renewal of
-      its lease checks it is still this attempt's; one with a cancel
-      requested ends ``CANCELLED`` here, before any work.
+      its lease (``start_job``) checks it is still this attempt's and records
+      that the attempt started, so an expiry from then on is a crash; one with
+      a cancel requested ends ``CANCELLED`` here, before any work.
     - ``complete``: ``settle_job(COMPLETED)``, with the degraded stages.
     - ``fail``: ``fail_job`` with the classified failure, which decides between
       a retry, a final failure and poison; only a final failure has the error
@@ -145,13 +146,15 @@ class JobsTaskState(TaskStatePort):
 
     async def start(self, task: TaskRef) -> bool:
         attempt, owner = _token(task)
-        renewed = await self._jobs.heartbeat_jobs(
-            claims=[(task.task_id, attempt)], owner=owner, lease_seconds=self._lease_seconds
+        # Renews the lease and records the start: from here the sweeper treats
+        # an expiry as this attempt's crash (charged to a solo run).
+        cancel_requested = await self._jobs.start_job(
+            job_id=task.task_id, attempt=attempt, owner=owner, lease_seconds=self._lease_seconds
         )
-        if task.task_id not in renewed:
+        if cancel_requested is None:
             # No longer this attempt's: reclaimed, or ended by someone else.
             return False
-        if renewed[task.task_id]:
+        if cancel_requested:
             # Cancelled while it waited for this worker: nothing ran, so it
             # ends now. A committed job ("committed") is never cancelled; it
             # can't be waiting to start.

@@ -223,7 +223,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `payload`        | JSONB (nullable) | The job's arguments; the callback token only encrypted |
 | `object_key`     | String (nullable) | The upload in the object store |
 | `attempt`        | Integer | Incremented by each claim, never decremented: it names one run, in the fencing token and on every chunk |
-| `failures`       | Integer | Runs charged to the job; it fails as `poison` when they reach `max_attempts`. A shutdown, a service outage or a crash shared with other jobs is not charged |
+| `failures`       | Integer | Runs charged to the job; it fails as `poison` when they reach `max_attempts`. A shutdown, a service outage, a crash shared with other jobs, or (since UNRELEASED) an attempt that never started is not charged |
 | `max_attempts`   | Integer | Default 3 |
 | `workspace_attachment` | JSONB (nullable) | The catalog commit records `{"<workspace id>": {"pk": 42, "done": false}}`. Recovery skips completed links and workspaces missing at commit (`pk: null`) or deleted since. |
 | `first_failed_at` | DateTime (tz, nullable) | The first failure on a service that was down; the retry budget (`INDEXING_DEPENDENCY_RETRY_BUDGET`) counts from it |
@@ -231,6 +231,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, ...); also `cancelled`, `superseded`, `deleted` |
 | `lease_owner`, `lease_expires_at`, `heartbeat_at` | String, DateTime (tz) (nullable) | The worker holding the running attempt, and its lease |
 | `claimed_at`     | DateTime (tz, nullable) | The last claim; a partition's turn in the claim's fair order |
+| `unstarted_attempt` | Integer (nullable) | Since UNRELEASED: the attempt a claim granted, cleared when its worker starts it. An expired lease while it still equals `attempt` is not charged |
 | `vector_removal_pending` | Boolean | The job ended `FAILED` or `CANCELLED` after running, and its chunks are still to remove; the sweeper retries the removal until it is done, and no purge deletes the row before then |
 | `cancel_requested` | Boolean | Set by a cancel; a running attempt stops at its next stage boundary |
 | `available_at`   | DateTime (tz) | Earliest claim, retry backoff included |
@@ -253,7 +254,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - A terminal row never reopens: once `COMPLETED`, `FAILED` or `CANCELLED`, later writes cannot change its `status`, `error` or `completed_at`
 - At startup and every 2 minutes, a non-terminal row whose task the `TaskStateManager` no longer knows, and that has not been updated for 5 minutes, is marked `FAILED` as interrupted by a restart
 - Terminal rows are deleted 30 days after they settle
-- 2.3.8, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`. A job whose catalog commit happened (`files.indexed_by_job`) only ends `COMPLETED`: a failure after the commit is retried, uncharged, until the steps left are done. The one exception is a delete of its file: while the delete holds the file's fence, the job ends `CANCELLED` (`deleted`) instead of going back to the queue
+- 2.3.8, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`. Since UNRELEASED, an attempt its worker never started (a claim it never read, or the failed give-back of a claim it never started) goes back uncharged, solo or shared as it was, unless a cancel or a delete of its file or partition ends it `CANCELLED`. A job whose catalog commit happened (`files.indexed_by_job`) only ends `COMPLETED`: a failure after the commit is retried, uncharged, until the steps left are done, and an expired lease sends it back solo, started or not. The one exception is a delete of its file: while the delete holds the file's fence, the job ends `CANCELLED` (`deleted`) instead of going back to the queue
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

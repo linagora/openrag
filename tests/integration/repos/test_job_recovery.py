@@ -84,10 +84,16 @@ async def _claim(store, *, owner: str = "worker-a", limit: int = 1, lanes=("cpu"
     return await store.job_repo.claim_jobs(lanes=list(lanes), limit=limit, owner=owner, lease_seconds=90)
 
 
-async def _expire(store, *job_ids: str) -> None:
+async def _expire(store, *job_ids: str, started: bool = True) -> None:
+    """The worker dies holding the lease: after its start (a crash mid-run), or before it."""
     await store.pool.execute(
-        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = ANY($1::text[])",
+        """
+        UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second',
+                        unstarted_attempt = CASE WHEN $2::boolean THEN NULL ELSE unstarted_attempt END
+         WHERE id = ANY($1::text[])
+        """,
         list(job_ids),
+        started,
     )
 
 
@@ -458,6 +464,163 @@ async def test_r12d_a_shared_crash_is_not_charged_even_if_the_run_was_alone(post
     assert row["available_at"] <= row["now"]
     assert await _fence_holder(postgres_store, job.file_id) == job.id  # holds stay
     assert await _reservations(postgres_store, job.user_id) == 1
+
+
+async def _unstarted_attempt(store, job_id: str) -> int | None:
+    return await store.pool.fetchval("SELECT unstarted_attempt FROM jobs WHERE id = $1", job_id)
+
+
+@pytest.mark.parametrize("solo", [True, False])
+async def test_an_attempt_that_never_started_is_requeued_uncharged_as_it_was(postgres_store, submission, solo):
+    """#1750: its worker ran nothing of the job, so the expiry is not the job's: no charge, no backoff,
+    solo or shared as before, every hold kept."""
+    job = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = $2, failures = 1 WHERE id = $1", job.id, solo)
+    [running] = await _claim(postgres_store)
+    assert await _unstarted_attempt(postgres_store, job.id) == running.attempt
+
+    await _expire(postgres_store, job.id, started=False)
+    result = await _sweep(postgres_store)
+
+    assert (result.unstarted, result.reclaimed, result.sent_solo, result.poisoned) == (1, 0, 0, ())
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["run_alone"], row["lease_owner"]) == ("QUEUED", 1, solo, None)
+    assert row["available_at"] <= row["now"]
+    assert await _fence_holder(postgres_store, job.file_id) == job.id
+    assert await _reservations(postgres_store, job.user_id) == 1
+
+
+@pytest.mark.parametrize("solo", [True, False])
+async def test_a_cancelled_attempt_that_never_started_ends_cancelled(postgres_store, submission, solo):
+    """The cancel is read first: put back, the job would keep ``cancel_requested`` and no claim would take it."""
+    job = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = $2 WHERE id = $1", job.id, solo)
+    [running] = await _claim(postgres_store)
+    assert await _unstarted_attempt(postgres_store, job.id) == running.attempt
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    await _expire(postgres_store, job.id, started=False)
+    result = await _sweep(postgres_store)
+
+    assert (result.cancelled, result.unstarted, result.reclaimed, result.sent_solo) == (1, 0, 0, 0)
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"]) == ("CANCELLED", 0)
+    assert await _fence_holder(postgres_store, job.file_id) is None
+    assert await _reservations(postgres_store, job.user_id) == 0
+
+
+@pytest.mark.parametrize("solo", [True, False])
+async def test_a_committed_job_s_unstarted_attempt_still_goes_back_solo(postgres_store, submission, solo):
+    """The committed check comes first: the attempt that finishes a committed job renews its lease
+    without recording a start, so its marker can't tell whether it ran."""
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=first.attempt, owner="worker-a")
+        == DocumentStatus.QUEUED
+    )
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = $2 WHERE id = $1", job.id, solo)
+    [running] = await _claim(postgres_store)
+    assert await _unstarted_attempt(postgres_store, job.id) == running.attempt
+
+    await _expire(postgres_store, job.id, started=False)
+    result = await _sweep(postgres_store)
+
+    assert (result.committed, result.unstarted) == (1, 0)
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["run_alone"]) == ("QUEUED", 0, True)
+
+
+async def test_a_solo_job_whose_attempts_never_start_is_never_poisoned(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", job.id)
+
+    for _ in range(4):
+        [running] = await _claim(postgres_store)
+        await _expire(postgres_store, job.id, started=False)
+        await _sweep(postgres_store)
+
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["attempt"]) == ("QUEUED", 0, 4)
+
+
+async def test_a_started_attempt_s_expiry_is_still_charged(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", job.id)
+    [running] = await _claim(postgres_store)
+    repository = postgres_store.job_repo
+    assert (
+        await repository.start_job(job_id=job.id, attempt=running.attempt, owner="worker-a", lease_seconds=90) is False
+    )
+    assert await _unstarted_attempt(postgres_store, job.id) is None
+
+    await _expire(postgres_store, job.id, started=False)  # as it stands: started
+    result = await _sweep(postgres_store)
+
+    assert (result.unstarted, result.reclaimed) == (0, 1)
+    assert (await _row(postgres_store, job.id))["failures"] == 1
+
+
+@pytest.mark.parametrize("marker", ["null", "earlier attempt"])
+async def test_an_attempt_claimed_by_a_worker_older_than_the_marker_is_charged_as_before(
+    postgres_store, submission, marker
+):
+    """A claim from before the column leaves it null, or at an earlier attempt's number: not this
+    attempt's, so its expiry counts as a crash, as it did."""
+    job = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", job.id)
+    [running] = await _claim(postgres_store)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET unstarted_attempt = $2 WHERE id = $1",
+        job.id,
+        None if marker == "null" else running.attempt - 1,
+    )
+
+    await _expire(postgres_store, job.id, started=False)
+    result = await _sweep(postgres_store)
+
+    assert (result.unstarted, result.reclaimed) == (0, 1)
+    assert (await _row(postgres_store, job.id))["failures"] == 1
+
+
+async def test_start_job_records_the_start_of_its_own_attempt_only(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    repository = postgres_store.job_repo
+
+    # Neither a heartbeat nor another attempt's or owner's start marks it started.
+    assert await repository.heartbeat_jobs(claims=[(job.id, running.attempt)], owner="worker-a", lease_seconds=90) == {
+        job.id: False
+    }
+    assert (
+        await repository.start_job(job_id=job.id, attempt=running.attempt + 1, owner="worker-a", lease_seconds=90)
+        is None
+    )
+    assert (
+        await repository.start_job(job_id=job.id, attempt=running.attempt, owner="worker-b", lease_seconds=90) is None
+    )
+    assert await _unstarted_attempt(postgres_store, job.id) == running.attempt
+
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+    assert (
+        await repository.start_job(job_id=job.id, attempt=running.attempt, owner="worker-a", lease_seconds=90) is True
+    )
+    assert await _unstarted_attempt(postgres_store, job.id) is None
+
+
+async def test_a_start_after_the_lease_expired_records_nothing(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await _expire(postgres_store, job.id, started=False)
+
+    assert (
+        await postgres_store.job_repo.start_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", lease_seconds=90
+        )
+        is None
+    )
+    assert await _unstarted_attempt(postgres_store, job.id) == running.attempt
 
 
 async def test_r12a_a_solo_job_whose_worker_dies_three_times_is_poisoned(postgres_store, submission, callback_key):

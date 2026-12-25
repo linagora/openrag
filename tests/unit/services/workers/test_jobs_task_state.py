@@ -41,6 +41,10 @@ class _Jobs:
         self._record("heartbeat_jobs", kwargs)
         return self._renewed
 
+    async def start_job(self, **kwargs: Any) -> bool | None:
+        self._record("start_job", kwargs)
+        return self._renewed.get(kwargs["job_id"])
+
     async def settle_job(self, **kwargs: Any) -> str:
         self._record("settle_job", kwargs)
         return self._settled
@@ -55,13 +59,13 @@ def test_it_is_a_task_state_port() -> None:
 
 
 @pytest.mark.asyncio
-async def test_start_renews_the_attempts_lease_and_writes_nothing_else() -> None:
+async def test_start_renews_the_attempts_lease_and_records_its_start_only() -> None:
     jobs = _Jobs()
 
     assert await JobsTaskState(jobs, lease_seconds=90).start(TASK) is True
 
     assert jobs.calls == [
-        ("heartbeat_jobs", {"claims": [("job-1", 3)], "owner": "host-1-abc", "lease_seconds": 90}),
+        ("start_job", {"job_id": "job-1", "attempt": 3, "owner": "host-1-abc", "lease_seconds": 90}),
     ]
 
 
@@ -71,7 +75,7 @@ async def test_start_is_false_for_an_attempt_that_lost_its_claim() -> None:
 
     assert await JobsTaskState(jobs, lease_seconds=90).start(TASK) is False
 
-    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs"]
+    assert [name for name, _ in jobs.calls] == ["start_job"]
 
 
 @pytest.mark.asyncio

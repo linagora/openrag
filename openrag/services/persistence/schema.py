@@ -458,6 +458,11 @@ jobs = Table(
     Column("run_alone", Boolean, server_default=text("false"), nullable=False),
     Column("error_code", Text),
     Column("claimed_at", DateTime(timezone=True)),
+    # The attempt a claim granted, until its worker starts it (#1750). An
+    # expiry while it still equals ``attempt`` ran nothing of the job, so the
+    # sweeper doesn't charge it. A worker older than the column never sets it:
+    # its attempts are charged as before.
+    Column("unstarted_attempt", Integer),
     # A job ended with no later run to clean up after it: its chunks are still
     # to remove, outside the settle's transaction (section 4).
     Column("vector_removal_pending", Boolean, server_default=text("false"), nullable=False),

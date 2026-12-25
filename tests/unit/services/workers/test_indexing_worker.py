@@ -449,6 +449,10 @@ class _Jobs:
             raise ConnectionError("down")
         return self.renewed
 
+    async def start_job(self, *, job_id: str, attempt: int, owner: str, lease_seconds: int) -> bool | None:
+        renewed = await self.heartbeat_jobs(claims=[(job_id, attempt)], owner=owner, lease_seconds=lease_seconds)
+        return renewed.get(job_id)
+
     async def claim_jobs(self, **_kwargs: Any) -> list[IndexationJob]:
         return self.claimed
 
