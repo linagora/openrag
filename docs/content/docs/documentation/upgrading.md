@@ -889,11 +889,16 @@ To move a Kubernetes deployment to `queue`:
    Under Ray Serve, the API runs on the Ray cluster: delete the application too.
 3. Set `indexing.backend: queue` and `env.secrets.INDEXING_SECRETS_KEY`, remove what belongs to
    Ray (the chart names it), and run `helm upgrade`. It starts the API again.
+
+   If you manage the Secret yourself (`env.existingSecret` or an external provider), the chart
+   can't read it. Before the upgrade, add `INDEXING_SECRETS_KEY` to that Secret, and remove
+   `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and `AUDIOLOADER=LocalWhisperLoader` from it: the API
+   refuses to start otherwise.
 4. Check `GET /ready` and send a file, as in step 4 above.
 
-To go back, wait until no task is active with the workers still running. Scale the API to 0 as
-in step 2, and the workers of every lane too. Each can take several minutes to stop: wait until
-all their pods are gone.
+To go back, stop sending files, and wait until no task is active with the workers still
+running. Scale the API to 0 as in step 2, and the workers of every lane too. Each can take
+several minutes to stop: wait until all their pods are gone.
 
 ```bash
 NS=<namespace>
