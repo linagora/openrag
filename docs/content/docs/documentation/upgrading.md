@@ -889,11 +889,16 @@ To move a Kubernetes deployment to `queue`:
    Under Ray Serve, the API runs on the Ray cluster: delete the application too.
 3. Set `indexing.backend: queue` and `env.secrets.INDEXING_SECRETS_KEY`, remove what belongs to
    Ray (the chart names it), and run `helm upgrade`. It starts the API again.
+
+   If you manage the Secret yourself (`env.existingSecret` or an external provider), the chart
+   can't read it. Before the upgrade, add `INDEXING_SECRETS_KEY` to that Secret, and remove
+   `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and `AUDIOLOADER=LocalWhisperLoader` from it: the API
+   refuses to start otherwise.
 4. Check `GET /ready` and send a file, as in step 4 above.
 
-To go back, wait until no task is active with the workers still running, scale the API and
-`<release fullname>-indexing-worker-cpu` to 0, wait for their pods to be gone, then set
-`indexing.backend: ray` and run `helm upgrade`. Set `FILE_FENCES: "postgres"` in `env.config`,
+To go back, stop sending files, and wait until no task is active with the workers still
+running. Scale the API and `<release fullname>-indexing-worker-cpu` to 0, and wait for their
+pods to be gone. Then set `indexing.backend: ray` and run `helm upgrade`. Set `FILE_FENCES: "postgres"` in `env.config`,
 and keep `INDEXING_SECRETS_KEY`, for the jobs that may be left in the queue.
 
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
