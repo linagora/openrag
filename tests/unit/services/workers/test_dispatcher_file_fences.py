@@ -15,6 +15,7 @@ from core.utils.exceptions import (
     FileFenceLostError,
     FileFenceUnavailableError,
     PartitionNotFoundError,
+    PostgresError,
     ServiceUnavailableError,
 )
 from services.workers.dispatcher import WorkerDispatcher
@@ -1227,3 +1228,80 @@ async def test_a_refused_copy_removes_its_chunks_even_when_the_catalog_cannot_be
     cleanup_filter = store.delete_by_filter.await_args.args[0]
     assert cleanup_filter["file_id"] == FILE_ID
     assert cleanup_filter[INDEXING_TASK_ID_METADATA_KEY].startswith(COPY_CONTENT_CLAIM_TOKEN_PREFIX)
+
+
+# ── A delete of a file a queue worker still indexes (#1683) ──────────
+
+
+def _deleter_with_queue(fences: FileFenceRepository | None, *, running: Any, timeout: float = 5.0):
+    """A dispatcher and its calls, in order; ``running`` is what each probe answers."""
+    dispatcher = _dispatcher(fences, timeout=timeout)
+    calls = MagicMock()
+    calls.cancel_file_jobs = AsyncMock(return_value=0)
+    calls.has_running_file_job = AsyncMock(side_effect=running)
+    calls.delete_by_filter = AsyncMock(return_value=0)
+    dispatcher._job_repo = calls
+    dispatcher._vector_store.delete_by_filter = calls.delete_by_filter
+    return dispatcher, calls
+
+
+@pytest.mark.asyncio
+async def test_a_delete_stops_the_queue_jobs_then_waits_then_deletes() -> None:
+    dispatcher, calls = _deleter_with_queue(InMemoryFileFences(), running=[True, True, False])
+
+    await dispatcher.delete_file(FILE_ID, PARTITION)
+
+    names = [name for name, _, _ in calls.mock_calls]
+    assert names[:4] == ["cancel_file_jobs", *["has_running_file_job"] * 3]
+    assert set(names[4:]) == {"delete_by_filter"}
+    calls.cancel_file_jobs.assert_awaited_once_with(PARTITION, FILE_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_probe_that_fails_deletes_nothing_and_leaves_the_fence_to_expire() -> None:
+    fences = InMemoryFileFences()
+    dispatcher, calls = _deleter_with_queue(fences, running=ConnectionError("catalog down"))
+
+    with pytest.raises(FileFenceUnavailableError, match="still stopping"):
+        await dispatcher.delete_file(FILE_ID, PARTITION)
+
+    calls.delete_by_filter.assert_not_awaited()
+    assert fences.holder().kind is FileFenceKind.DELETE
+
+
+@pytest.mark.asyncio
+async def test_a_fence_lost_during_the_wait_deletes_nothing() -> None:
+    fences = InMemoryFileFences()
+
+    async def _taken_over(*args) -> bool:
+        still_running = fences.holder().holder_id != "other-delete"
+        fences.hold(FileFenceKind.DELETE, "other-delete")
+        return still_running
+
+    dispatcher, calls = _deleter_with_queue(fences, running=_taken_over)
+
+    with pytest.raises(FileFenceLostError):
+        await dispatcher.delete_file(FILE_ID, PARTITION)
+
+    calls.delete_by_filter.assert_not_awaited()
+    assert fences.holder().holder_id == "other-delete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["cancel", "renew"])
+async def test_a_delete_postgres_does_not_answer_is_refused_and_can_be_retried(failing: str) -> None:
+    """A command timeout is a ``PostgresError``, a 500 on its own."""
+    fences = InMemoryFileFences()
+    dispatcher, calls = _deleter_with_queue(fences, running=[True, False])
+    timed_out = AsyncMock(side_effect=PostgresError("command timeout"))
+    if failing == "cancel":
+        calls.cancel_file_jobs = timed_out
+    else:
+        fences.renew = timed_out
+
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file(FILE_ID, PARTITION)
+
+    timed_out.assert_awaited()
+    calls.delete_by_filter.assert_not_awaited()
+    assert fences.holder().kind is FileFenceKind.DELETE

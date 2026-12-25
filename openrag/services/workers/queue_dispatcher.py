@@ -22,8 +22,10 @@ from core.utils.cancellation import wait_out
 from core.utils.error_summary import extract_task_error_reason
 from core.utils.exceptions import (
     ConflictError,
+    FileFenceLostError,
     FileFenceUnavailableError,
     OpenRAGError,
+    PostgresError,
     PostgresUnavailableError,
     mark_indexing_worker_may_be_running,
 )
@@ -176,13 +178,17 @@ class QueueDispatcher(FileOperations):
 
     async def delete_file(self, file_id: str, partition: str) -> None:
         holder = uuid.uuid4().hex
-        cancelled = await self._jobs.cancel_file_jobs(partition, file_id, delete_holder_id=holder)
-        if cancelled is None:
-            # The partition was absent when the transaction ran.
-            return
-        fence = await self._fences.get_live(partition=partition, file_id=file_id)
+        try:
+            cancelled = await self._jobs.cancel_file_jobs(partition, file_id, delete_holder_id=holder)
+            if cancelled is None:
+                # The partition was absent when the transaction ran.
+                return
+            fence = await self._fences.get_live(partition=partition, file_id=file_id)
+        except PostgresError as exc:
+            # A command timeout too, which would otherwise answer 500.
+            raise FileFenceUnavailableError(file_id, partition) from exc
         if fence is None or fence.kind != FileFenceKind.DELETE or fence.holder_id != holder:
-            raise FileFenceUnavailableError(file_id, partition)
+            raise FileFenceLostError(file_id, partition)
         await self._file_fences.hold(
             partition=partition,
             file_id=file_id,
@@ -213,8 +219,7 @@ class QueueDispatcher(FileOperations):
             ) from exc
         # A long drain can outlive the lease checked before we started waiting.
         # Confirm ownership again before touching the successor's storage.
-        if not await self._file_fences.renew(partition=partition, file_id=file_id, holder_id=holder):
-            raise FileFenceUnavailableError(file_id, partition)
+        await self._file_fences.confirm(partition=partition, file_id=file_id, holder_id=holder)
         await self._delete_storage(file_id=file_id, partition=partition)
 
     async def cancel_task(self, task_id: str) -> bool:

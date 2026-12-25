@@ -882,7 +882,7 @@ async def test_delete_keeps_the_fence_when_the_drain_read_fails(queue, postgres_
 async def test_delete_raises_when_a_metadata_update_took_the_fence(queue, postgres_store, monkeypatch):
     """The delete's own fence expired and a metadata update holds the file now: the delete must report the fence
     loss (a retryable 409), not return 204 while the file remains (#1647 review)."""
-    from core.utils.exceptions import FileFenceUnavailableError
+    from core.utils.exceptions import FileFenceLostError
 
     dispatcher, _, vectors = queue
     await submit(queue, task="fence-taken", file="fence-taken")
@@ -901,13 +901,13 @@ async def test_delete_raises_when_a_metadata_update_took_the_fence(queue, postgr
         return result
 
     monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", expire_and_hand_over)
-    with pytest.raises(FileFenceUnavailableError):
+    with pytest.raises(FileFenceLostError):
         await dispatcher.delete_file("fence-taken", PARTITION)
     vectors.delete_by_filter.assert_not_awaited()
 
 
 async def test_delete_losing_ownership_during_drain_leaves_storage_alone(queue, postgres_store, monkeypatch):
-    from core.utils.exceptions import FileFenceUnavailableError
+    from core.utils.exceptions import FileFenceLostError
 
     dispatcher, _, vectors = queue
 
@@ -919,14 +919,32 @@ async def test_delete_losing_ownership_during_drain_leaves_storage_alone(queue, 
         return False
 
     monkeypatch.setattr(postgres_store.job_repo, "has_running_file_job", hand_over)
-    with pytest.raises(FileFenceUnavailableError):
+    with pytest.raises(FileFenceLostError):
         await dispatcher.delete_file("file", PARTITION)
     vectors.delete_by_filter.assert_not_awaited()
     assert (await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")).holder_id == "successor"
 
 
+@pytest.mark.parametrize("failing", ["cancel_file_jobs", "renew"])
+async def test_delete_answers_unavailable_when_postgres_times_out(queue, postgres_store, monkeypatch, failing):
+    """A command timeout is a PostgresError, a 500 on its own: the delete asks for a retry instead."""
+    from core.utils.exceptions import FileFenceUnavailableError, PostgresError
+
+    dispatcher, _, vectors = queue
+    owner = postgres_store.job_repo if failing == "cancel_file_jobs" else postgres_store.file_fence_repo
+
+    async def timed_out(*args, **kwargs):
+        raise PostgresError("Postgres did not answer within the command timeout")
+
+    monkeypatch.setattr(owner, failing, timed_out)
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("timed-out", PARTITION)
+    vectors.delete_by_filter.assert_not_awaited()
+    await postgres_store.pool.execute("DELETE FROM file_fences WHERE file_id = 'timed-out'")
+
+
 async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monkeypatch):
-    from core.utils.exceptions import FileFenceUnavailableError
+    from core.utils.exceptions import FileFenceLostError
 
     dispatcher, _, vectors = queue
     cancel = postgres_store.job_repo.cancel_file_jobs
@@ -937,7 +955,7 @@ async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monke
         return result
 
     monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", expire)
-    with pytest.raises(FileFenceUnavailableError):
+    with pytest.raises(FileFenceLostError):
         await dispatcher.delete_file("file", PARTITION)
     vectors.delete_by_filter.assert_not_awaited()
 
