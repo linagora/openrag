@@ -746,11 +746,34 @@ restarted:
 
 Until it restarts, a pod keeps the value it started with: Prometheus scrapes fail with 403
 after a `METRICS_TOKEN` change. `AUTH_TOKEN` is different: the admin token is stored in the
-database, and each OpenRAG process that initializes with an `AUTH_TOKEN` writes its own value
-there. The old token works until a process starts with the new value. During a rolling
-update, or while old Ray pods still serve the API, a process that starts with the old value
-puts the old token back. Once no old pod is left, check that the old token is refused; if it
-still works, restart the API once more.
+database, and the first OpenRAG process that initializes with the new value writes it there.
+The old token works until then and is refused afterwards. A process that starts later with
+the old value, during a rolling update or in an old Ray pod, leaves the new token in place
+and logs a warning. To rotate, pick a value never used before: a previous one is ignored.
+
+The old token can still come back in these cases:
+
+- A process running a release without this protection starts with the old value. Replace all
+  of them before you rely on it.
+- The old value was replaced before the upgrade to a release with this protection, so it was
+  never recorded. A process that starts with it is then taken for a rotation, and the token
+  it replaces is ignored from then on.
+- The database schema was downgraded, which drops the record of replaced values, even if it
+  was upgraded again afterwards.
+- The admin row (`users.id = 1`) was deleted from the database by hand. The next process to
+  start creates it again with the `AUTH_TOKEN` it holds, even a replaced one.
+
+Once no old pod is left, check that the new token is accepted and the old one refused. If
+not, set `AUTH_TOKEN` to another value never used before: restarting with the same one may
+not be enough.
+
+If the token leaked, call `POST /users/1/regenerate_token` first: it cuts the old token at
+once. Then rotate `AUTH_TOKEN`. Between the two, a process that restarts with the old value
+still writes it back. Don't reuse the regenerated token as the new `AUTH_TOKEN`: if such a
+process restarts first, that token is ignored from then on.
+
+To go back to the previous value on purpose, see
+[Undo a rotation](/openrag/documentation/upgrading/#undo-a-rotation).
 
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
