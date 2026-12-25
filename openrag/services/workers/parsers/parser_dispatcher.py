@@ -14,9 +14,10 @@ pool/library for a backend it doesn't exercise.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
-from collections.abc import Awaitable, Callable
-from typing import Any, Literal, get_args
+from collections.abc import Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from core.config.indexing_backend import uses_ray
 from core.config.model_endpoints import ModelEndpointConfig
@@ -25,10 +26,13 @@ from core.indexing.parsers.progress import report_parser_substage
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.observability.ray_metrics import record_parse_completion, seed_parse_watchdog
-from core.utils.exceptions import PdfLoaderNeedsRayError
+from core.utils.exceptions import ConfigError, PdfLoaderNeedsRayError
 from core.utils.logging import get_logger
-from services.workers.parsers.routing import _PDF_BACKENDS, _configured_pdf_backend
+from services.workers.parsers.routing import _BACKEND_LANES, _PDF_BACKENDS, _configured_pdf_backend
 from services.workers.parsers.routing import lane_for as lane_for
+
+if TYPE_CHECKING:
+    from services.workers.parsers.pdf_engine import LocalPdfEngine
 
 logger = get_logger()
 
@@ -36,6 +40,8 @@ TranscriptionPromptResolver = Callable[[], Awaitable[str | None]]
 TranscriptionEndpointResolver = Callable[[], ModelEndpointConfig | None | Awaitable[ModelEndpointConfig | None]]
 PdfEngines = Literal["ray", "local", "none"]
 _PDF_ENGINES: frozenset[str] = frozenset(get_args(PdfEngines))
+#: The backends that convert on a :class:`LocalPdfEngine` with ``pdf_engines="local"``.
+LOCAL_ENGINE_BACKENDS: frozenset[str] = frozenset({"marker", "docling"})
 
 # The PDF backends that need an engine (``PdfEngines``), with the loader that selects each.
 _ENGINE_BACKENDS: dict[str, str] = {"marker": "MarkerLoader", "docling": "DoclingLoader"}
@@ -103,9 +109,64 @@ class ParserDispatcher(DocumentParser):
         self._transcription_endpoint_resolver = transcription_endpoint_resolver
         self._by_name: dict[str, DocumentParser] = {}
         self._pdf_engines = pdf_engines
+        # The local engines built so far, by backend: what start_engines,
+        # engine_slots and close_engines reach. One per backend, as the
+        # parsers are cached.
+        self._local_engines: dict[str, LocalPdfEngine] = {}
+        # The backends this process may build a local engine for, once a
+        # worker says which lanes it serves; None: any (allow_local_engines).
+        self._allowed_local_engines: frozenset[str] | None = None
 
     def supported_types(self) -> list[str]:
         return [doc_type.value for doc_type in DocumentType]
+
+    def allow_local_engines(self, backends: Iterable[str]) -> None:
+        """Build a local engine for *backends* only: a file that needs another fails instead of loading it.
+
+        A queue worker serves some lanes; a GPU parser runs only on its own
+        lane, so a CPU-lane worker that meets a Marker or Docling file anyway
+        fails that file with the mismatch named, and never loads the models.
+        """
+        names = frozenset(backends)
+        _check_local_engine_backends(names)
+        self._allowed_local_engines = names
+
+    async def start_engines(self, backends: Iterable[str]) -> None:
+        """Build the parsers of *backends* and start their local engines, one after the other.
+
+        Marker and Docling load their models here, before a worker claims a
+        job, instead of on the first PDF. With ``pdf_engines="ray"`` nothing
+        starts: the Ray pools load their own models.
+        """
+        names = list(dict.fromkeys(backends))
+        _check_local_engine_backends(names)
+        if self._pdf_engines != "local":
+            return
+        for name in names:
+            self._get(name)
+            await self._local_engines[name].start()
+
+    def engine_slots(self, backend: str) -> int | None:
+        """How many chunks *backend*'s local engine converts at once; ``None`` with ``pdf_engines="ray"``."""
+        _check_local_engine_backends([backend])
+        if self._pdf_engines != "local":
+            return None
+        self._get(backend)
+        return self._local_engines[backend].slots
+
+    async def close_engines(self, grace: float) -> None:
+        """Close every local engine built so far, at the same time.
+
+        Each waits up to *grace* seconds for its running chunks, then kills its
+        children. A close that fails is logged: the rest of a shutdown goes on.
+        """
+        engines = list(self._local_engines.items())
+        results = await asyncio.gather(*(engine.close(grace) for _, engine in engines), return_exceptions=True)
+        for (name, _), result in zip(engines, results, strict=True):
+            if isinstance(result, Exception):
+                logger.opt(exception=result).error(f"Closing the {name} engine failed")
+            elif isinstance(result, BaseException):
+                raise result
 
     async def parse(self, document: Document) -> ProcessedDocument:
         ext = Document.type_extension(document.filename, document.metadata.get("mimetype"))
@@ -220,7 +281,15 @@ class ParserDispatcher(DocumentParser):
                 attachment_parsers[ext] = self._get(self._resolve_backend(dtype, ext))
             except Exception as exc:  # a missing backend must not break .eml parsing
                 logger.warning(f"EML attachment parser for '.{ext}' unavailable: {exc}")
-        return _create("core.indexing.parsers.eml_parser", "eml", attachment_parsers=attachment_parsers)
+        # Only the queue worker (``pdf_engines="local"``) retries an email whose
+        # attachment met an outage: on Ray it would be lost, so it completes
+        # without that attachment, as before.
+        return _create(
+            "core.indexing.parsers.eml_parser",
+            "eml",
+            attachment_parsers=attachment_parsers,
+            outage_fails_the_email=self._pdf_engines == "local",
+        )
 
     def _build_marker(self) -> DocumentParser:
         from services.workers.parsers.marker_workers import MarkerLoader, RayMarkerConversion
@@ -228,7 +297,9 @@ class ParserDispatcher(DocumentParser):
         if self._pdf_engines == "local":
             from services.workers.parsers.marker_engine import local_marker_engine
 
+            self._check_local_engine_allowed("marker")
             conversion = local_marker_engine(self._config)
+            self._local_engines["marker"] = conversion
         else:
             conversion = RayMarkerConversion()
         return _create("core.indexing.parsers.pdf.marker", "marker", pool=MarkerLoader(conversion))
@@ -239,11 +310,22 @@ class ParserDispatcher(DocumentParser):
         if self._pdf_engines == "local":
             from services.workers.parsers.docling_engine import local_docling_engine
 
+            self._check_local_engine_allowed("docling")
             conversion = local_docling_engine(self._config)
+            self._local_engines["docling"] = conversion
         else:
             conversion = RayDoclingConversion()
         loader = DoclingLoader(conversion, memory_limit_mb=self._config.loader.docling_parse_memory_limit_mb)
         return _create("core.indexing.parsers.pdf.docling", "docling", pool=loader)
+
+    def _check_local_engine_allowed(self, backend: str) -> None:
+        allowed = self._allowed_local_engines
+        if allowed is not None and backend not in allowed:
+            served = sorted(_BACKEND_LANES[name] for name in allowed) or ["no GPU lane"]
+            raise ConfigError(
+                f"This file needs {backend}, which runs on the {_BACKEND_LANES[backend]} lane; "
+                f"this worker serves {', '.join(served)}. Its lane and its parsing strategy disagree."
+            )
 
     def _build_local_whisper(self) -> DocumentParser:
         from services.workers.parsers.whisper_workers import LocalWhisperLoader
@@ -352,6 +434,12 @@ class _PdfStrategyParser(DocumentParser):
         if document.content_type is DocumentType.PDF:
             return await self._dispatcher._parse_with(self._pdf_backend, document)
         return await self._dispatcher.parse(document)
+
+
+def _check_local_engine_backends(names: Iterable[str]) -> None:
+    unknown = sorted(set(names) - LOCAL_ENGINE_BACKENDS)
+    if unknown:
+        raise ValueError(f"No local engine for {unknown}; expected some of {sorted(LOCAL_ENGINE_BACKENDS)}")
 
 
 # Only backends that need a non-conventional module path (``pymupdf`` lives

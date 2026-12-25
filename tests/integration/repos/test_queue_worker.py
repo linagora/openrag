@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from core.config.indexation_pipeline import IndexationPipelineConfig
+from core.config.root import Settings
 from core.models.catalog import DocumentStatus, IndexationJob
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
@@ -25,6 +27,7 @@ from services.persistence.connection import ConnectionManager
 from services.persistence.job_repo import PgJobRepository
 from services.workers.indexer_actor import IndexerWorker
 from services.workers.indexing_worker import QueueWorker
+from services.workers.parsers.routing import lane_for
 from services.workers.pipeline_builder import build_indexing_pipeline
 from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 
@@ -128,6 +131,12 @@ class _Runtime:
         self.attached: list[dict[str, Any]] = []
         self.settled: list[tuple[str | None, bool]] = []
 
+    async def start(self, lanes) -> None:
+        """The cpu lane starts nothing."""
+
+    async def close(self, grace: float) -> None:
+        """Nothing was started."""
+
     def build_worker(self, task_state, *, max_active_tasks: int) -> IndexerWorker:
         pipeline = build_indexing_pipeline(
             parser=self.parser, chunker=_Chunker(), embedder=_Embedder(), vector_store=self.vectors
@@ -155,6 +164,11 @@ class _Runtime:
 
     def indexation_config_active(self, _config: Any) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
+
+    def lane_for(self, filename: str, mimetype: str | None, indexation_config: dict[str, Any] | None) -> str:
+        """The production routing under the default settings, which these suites' enqueues use too."""
+        config = IndexationPipelineConfig.model_validate(indexation_config) if indexation_config is not None else None
+        return lane_for(filename, mimetype, config, Settings())
 
 
 class _Sender:

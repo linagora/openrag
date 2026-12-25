@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import torch.multiprocessing as mp
-from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
+from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError, ServiceUnavailableError
 from core.utils.logging import get_logger
 from core.utils.retry import caused_by, retry_with_backoff
 
@@ -32,8 +32,17 @@ from .fair_slots import FairSlotQueue
 logger = get_logger()
 
 
-class PdfEngineClosed(RuntimeError):
-    """The engine was closed and converts nothing more."""
+class PdfEngineClosed(ServiceUnavailableError, RuntimeError):
+    """The engine was closed and converts nothing more.
+
+    A 503: the worker is stopping, not the file failing. A job whose
+    conversion it cuts short (a worker that exits on an error closes its
+    engines at once) is requeued uncharged, as for any dependency outage,
+    and runs again on another worker (#1585).
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="PDF_ENGINE_CLOSED")
 
 
 @dataclass(frozen=True)
@@ -194,6 +203,11 @@ class LocalPdfEngine:
         self._closed_signal: asyncio.Future | None = None
 
     @property
+    def slots(self) -> int:
+        """How many chunks this engine converts at once."""
+        return self._settings.slots
+
+    @property
     def healthy(self) -> bool:
         """False once closed, or while a slot's last child failed to be built or initialized."""
         return not self._closed and not self._failed_rebuilds
@@ -224,6 +238,9 @@ class LocalPdfEngine:
             return
         if self._preparing is None:
             self._preparing = asyncio.create_task(self._prepare())
+            # Read even when the start that awaited it was cancelled (the
+            # worker's stop, its start timeout): the shield leaves it running.
+            self._preparing.add_done_callback(_retrieve_outcome)
         await asyncio.shield(self._preparing)
         # Closed while preparing: its threads are shut down.
         if self._closed:

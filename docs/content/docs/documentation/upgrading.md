@@ -764,11 +764,10 @@ What differs on `queue`:
   the API refuses to start until `AUDIOLOADER=OpenAIAudioLoader`.
 - **A PDF read by Marker or Docling** waits for a worker of its own lane,
   `gpu-marker` or `gpu-docling`, and so does every email when `PDFLOADER` is one of
-  them. Compose has a worker for the `cpu` lane only:
-  keep `PDFLOADER=PyMuPDFLoader`, and no preset with another parser, unless you run
-  such a worker yourself (`python -m di.indexing_worker --lane gpu-marker`). The
-  `legal` and `finance` presets created at startup are such presets: they read PDFs with
-  Marker, so change their `parsing_strategy` before using them. A file whose lane has no
+  them. On a GPU host, Compose's `indexing-worker-gpu` (profile `queue-gpu`) serves
+  both. On a CPU host, keep `PDFLOADER=PyMuPDFLoader`, and no preset with another
+  parser: the `legal` and `finance` presets created at startup read PDFs with Marker,
+  so change their `parsing_strategy` before using them there. A file whose lane has no
   worker stays `QUEUED`, and `/ready` doesn't report it.
 - **`extractText`** refuses a PDF whose loader is Marker or Docling with
   `409 PDF_LOADER_NEEDS_RAY`.
@@ -800,26 +799,43 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
    AUDIOLOADER=OpenAIAudioLoader
    ```
 
-3. Start the API and the worker. Name both profiles: `--profile queue` alone starts the
+3. Start the API and the workers. Name every profile: `--profile queue` alone starts the
    worker but leaves the API as it was, on `ray`. The worker then fails that API's tasks
    that take over 5 minutes, even while they run, and nothing at startup warns of it.
 
    ```sh
-   docker compose --profile "" --profile queue up -d    # GPU deployment
+   docker compose --profile "" --profile queue --profile queue-gpu up -d    # GPU deployment
    docker compose --profile cpu --profile queue up -d   # CPU deployment
    ```
 
 4. Check that `GET /ready` lists `queue` instead of `ray`, then send a file and follow
    its task until `COMPLETED`.
 
-To go back, stop sending files, and wait until no task is active with the worker still
-running: nothing on `ray` runs the jobs left in the queue. Then stop the worker
-(`docker compose --profile queue stop indexing-worker-cpu`), set `INDEXING_BACKEND=ray`
+To go back, stop sending files, and wait until no task is active with the workers still
+running: nothing on `ray` runs the jobs left in the queue. Then stop the workers
+(`docker compose --profile queue --profile queue-gpu stop indexing-worker-cpu indexing-worker-gpu`), set `INDEXING_BACKEND=ray`
 and `AUDIOLOADER` as before, and run `docker compose up -d` (`docker compose --profile cpu up -d`
 on a CPU deployment). Keep `FILE_FENCES=postgres`
 and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
 count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
 callbacks. See `INDEXING_BACKEND` in `env_vars.md`.
+
+## OpenRAG UNRELEASED: rolling back with the GPU queue worker
+
+Compose has a second queue worker, `indexing-worker-gpu` (profile `queue-gpu`),
+for the `gpu-marker` and `gpu-docling` lanes. Going back to a release without it:
+
+1. On `INDEXING_BACKEND=queue`, go back to `ray` first, as in
+   [indexing without Ray](#openrag-unreleased-indexing-without-ray): the previous
+   release refuses `queue`, and has no `POST /queue/fail-unserved` for the jobs left
+   in a lane.
+2. Stop and remove both queue workers from this release's checkout before the
+   previous release starts:
+   `$DC --profile queue --profile queue-gpu stop indexing-worker-cpu indexing-worker-gpu`,
+   then `$DC --profile queue --profile queue-gpu rm -sf indexing-worker-cpu indexing-worker-gpu`.
+   A worker left running keeps writing to the database with this release's code,
+   and the previous release's compose file has no `indexing-worker-gpu`, so a
+   stopped one stays behind as an orphan.
 
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
 

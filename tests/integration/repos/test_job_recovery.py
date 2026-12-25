@@ -497,10 +497,14 @@ async def test_r12a_a_solo_job_whose_worker_dies_three_times_is_poisoned(postgre
     assert await postgres_store.job_repo.get_queue_callback(job.id) is None
 
 
-async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store, submission):
-    """R12b and R12c: one bad file reaches poison; the three others lose nothing."""
-    jobs = [await _enqueue(postgres_store, submission, index) for index in range(4)]
-    running = await _claim(postgres_store, limit=4)
+@pytest.mark.parametrize("lane", ["cpu", "gpu-marker"])
+async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store, submission, lane):
+    """R12b and R12c: one bad file reaches poison; the three others lose nothing.
+
+    On a GPU lane too: a worker holding its engine's slots worth of jobs dies with one file.
+    """
+    jobs = [await _enqueue(postgres_store, submission, index, lane=lane) for index in range(4)]
+    running = await _claim(postgres_store, limit=4, lanes=(lane,))
     assert len(running) == 4
     await _expire(postgres_store, *(job.id for job in jobs))
     result = await _sweep(postgres_store)
@@ -512,10 +516,10 @@ async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store
     bad = jobs[0].id
     settled: set[str] = set()
     while True:
-        claimed = await _claim(postgres_store, owner="solo-worker", limit=4)
+        claimed = await _claim(postgres_store, owner="solo-worker", limit=4, lanes=(lane,))
         if not claimed:
             await _make_due(postgres_store, bad)
-            claimed = await _claim(postgres_store, owner="solo-worker", limit=4)
+            claimed = await _claim(postgres_store, owner="solo-worker", limit=4, lanes=(lane,))
             if not claimed:
                 break
         [one] = claimed  # each is claimed alone, with a new attempt number
@@ -672,7 +676,36 @@ async def test_give_back_with_a_cancel_requested_ends_cancelled(postgres_store, 
     assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
 
 
-# --- Retries (section 6) -----------------------------------------------------
+async def test_a_give_back_on_a_new_lane_requeues_it_there_uncharged_and_keeps_the_fence(postgres_store, submission):
+    """A PDF queued on cpu before the loader became Marker (#1585)."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    repo = postgres_store.job_repo
+
+    # Only the attempt's own token: another owner, or an earlier attempt, changes nothing.
+    assert await repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-b", lane="gpu-marker") is None
+    assert await repo.give_back_job(job_id=job.id, attempt=0, owner="worker-a", lane="gpu-marker") is None
+    assert (
+        await repo.give_back_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", lane="gpu-marker", delay_seconds=5.0
+        )
+        == DocumentStatus.QUEUED
+    )
+    # Once given back, the attempt is stale: a second give-back changes nothing.
+    assert await repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a", lane="cpu") is None
+
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["lease_owner"]) == ("QUEUED", 0, None)
+    assert row["available_at"] > row["now"]
+    assert await postgres_store.pool.fetchval("SELECT lane FROM jobs WHERE id = $1", job.id) == "gpu-marker"
+    assert await _fence_holder(postgres_store, job.file_id) == job.id
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
+    assert await _claim(postgres_store) == []
+    [again] = await _claim(postgres_store, lanes=("gpu-marker",))
+    assert again.attempt == running.attempt + 1
+
+
+# --- Retries (section 6)-----------------------------------------------------
 
 
 async def test_r19_a_milvus_rate_limit_waits_uncharged(postgres_store, submission):

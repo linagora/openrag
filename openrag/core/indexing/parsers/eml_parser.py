@@ -23,9 +23,10 @@ Attachment dispatch contract:
 - Unknown non-image attachments include only the manifest header.
 
 Failures are tolerated: a single attachment that errors does not
-propagate; we log and continue. The exception is a PDF no loader of this
+propagate; we log and continue. The exceptions are a PDF no loader of this
 process can read (:class:`PdfLoaderNeedsRayError`): every email with a PDF
-would lose its text without a word, so the email is refused.
+would lose its text without a word, so the email is refused; and, on the queue
+worker, an attachment whose parser is down, which fails the email for a retry.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from email.utils import parsedate_to_datetime
 
 from ...models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
 from ...utils.exceptions import PdfLoaderNeedsRayError
+from ...utils.failure_kind import DEPENDENCY_UNAVAILABLE, classify_failure
 from ..validators import CONTENT_SNIFF_BYTES, validate_content_matches_extension, validate_ooxml_package
 from .document_parser import DocumentParser
 from .html_parser import HtmlParser
@@ -72,9 +74,22 @@ class _AttachmentTextBudget:
 class EmlParser(DocumentParser):
     """Parse ``.eml`` into a single text block plus ImageBlocks; dispatch attachments via DI."""
 
-    def __init__(self, attachment_parsers: Mapping[str, DocumentParser] | None = None) -> None:
+    def __init__(
+        self,
+        attachment_parsers: Mapping[str, DocumentParser] | None = None,
+        *,
+        outage_fails_the_email: bool = False,
+    ) -> None:
+        """``outage_fails_the_email``: an attachment whose parser fails with
+        ``dependency_unavailable`` (``classify_failure``: its engine closed, the
+        endpoint it calls down) fails the email, instead of the email completing
+        without it. Only for a caller that retries such a failure (the queue
+        worker): elsewhere the email would be lost, where skipping the
+        attachment keeps the rest of it.
+        """
         self._attachment_parsers = dict(attachment_parsers or {})
         self._body_html_parser = HtmlParser()
+        self._outage_fails_the_email = outage_fails_the_email
 
     def supported_types(self) -> list[str]:
         return [DocumentType.EML.value]
@@ -299,6 +314,11 @@ class EmlParser(DocumentParser):
             except PdfLoaderNeedsRayError:
                 raise
             except Exception as exc:
+                if self._outage_fails_the_email and classify_failure(exc).error_code == DEPENDENCY_UNAVAILABLE:
+                    # Not the attachment failing: what parses it is down. The
+                    # email fails, retried uncharged, instead of completing
+                    # without it.
+                    raise
                 logger.warning("Attachment parser failed for %s: %s", attachment["filename"], exc)
 
         if ext in _IMAGE_EXTS:

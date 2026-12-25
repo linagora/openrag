@@ -92,7 +92,10 @@ class QueueDispatcher(FileOperations):
             filename=filename,
             user_id=user.get("id") if user else None,
             object_key=metadata.get("object_key"),
-            lane=lane_for(filename, metadata.get("mimetype"), config, self._settings),
+            # By the name the parse detects the type from, as the worker reroutes.
+            lane=lane_for(
+                metadata.get("original_filename") or filename, metadata.get("mimetype"), config, self._settings
+            ),
             payload={
                 "metadata": {**metadata, "source": path},
                 "workspace_ids": workspace_ids,

@@ -4,7 +4,7 @@
 #
 # Adds a Grafana Alloy container that discovers the OpenRAG containers through
 # the Docker socket, parses their JSON log lines and pushes them to LOKI_URL.
-# It also switches the API and the queue worker to LOG_FORMAT=json so enabling
+# It also switches the API and the queue workers to LOG_FORMAT=json so enabling
 # this overlay is the only step. In Kubernetes use the platform's collector instead (see
 # docs/documentation/loki_logs.md for the pipeline to add there).
 # Ray relays the workers' output onto the API process. Two of its defaults
@@ -29,6 +29,10 @@ services:
       <<: *json_logs
   # The queue worker (profile `queue`): its logs are shipped as the API's are.
   indexing-worker-cpu:
+    environment:
+      <<: *json_logs
+
+  indexing-worker-gpu:
     environment:
       <<: *json_logs
 
