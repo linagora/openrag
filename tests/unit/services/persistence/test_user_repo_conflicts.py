@@ -49,7 +49,6 @@ WRITES = {
         display_name="Jeanne", external_user_id=None, email=EMAIL, is_admin=False, file_quota=None
     ),
     "update_user": lambda repo: repo.update_user(7, email=EMAIL),
-    "update_user_fields": lambda repo: repo.update_user_fields(7, {"email": EMAIL}),
 }
 
 

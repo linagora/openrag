@@ -3,10 +3,10 @@
 Backs the ``users`` table (and, when the post-refactoring ``api_keys``
 table lands, ``api_keys``). The legacy
 :class:`components.indexer.vectordb.utils.PartitionFileManager` exposed
-eleven user-shaped methods (``create_user``, ``get_user_by_id``,
+user-shaped methods (``create_user``, ``get_user_by_id``,
 ``get_user_by_token``, ``delete_user``, ``update_user``, ``list_users``,
 ``regenerate_user_token``, ``user_exists``, ``get_user_by_external_id``,
-``update_user_fields``, ``_ensure_admin_user``) which map onto this class.
+``_ensure_admin_user``) which map onto this class.
 The six partition-membership methods moved to
 :class:`~services.persistence.partition_membership_repo.PgPartitionMembershipRepository`
 (7A.2 one-repo-per-entity layout). This class still *reads*
@@ -863,40 +863,6 @@ class PgUserRepository(UserRepository):
             "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)",
             user_id,
         )
-
-    # Whitelist mirrored from the legacy PartitionFileManager. Three
-    # layers (startup validator, claim parser, repo) all enforce the
-    # same set as defence-in-depth against an OIDC claim mapping that
-    # would otherwise let a remote IdP rewrite arbitrary user columns.
-    _OIDC_WRITABLE_USER_FIELDS = frozenset({"display_name", "email"})
-
-    async def update_user_fields(self, user_id: int, fields: dict[str, Any]) -> None:
-        """TODO(phase-9): remove. Strict-whitelist update for the OIDC claim mapper."""
-        if not fields:
-            return
-        bad = set(fields) - self._OIDC_WRITABLE_USER_FIELDS
-        if bad:
-            raise ValueError(f"Cannot update non-whitelisted user fields: {sorted(bad)}")
-        cleaned = {k: v for k, v in fields.items() if v is not None}
-        if not cleaned:
-            return
-        if "email" in cleaned and isinstance(cleaned["email"], str):
-            cleaned["email"] = cleaned["email"].strip().lower()
-        sets: list[str] = []
-        params: list[Any] = []
-        for key, value in cleaned.items():
-            params.append(value)
-            sets.append(f"{key} = ${len(params)}")
-        params.append(user_id)
-        try:
-            result = await self.pool.execute(
-                f"UPDATE users SET {', '.join(sets)} WHERE id = ${len(params)}",
-                *params,
-            )
-        except asyncpg.UniqueViolationError as exc:
-            raise _as_user_conflict(exc) from None
-        if not result.endswith(" 1"):
-            raise ValueError(f"User {user_id} not found")
 
     async def ensure_admin_user(self, admin_token: str | None) -> str:
         """TODO(phase-9): remove. Bootstrap mirror of the legacy admin-bootstrap.
