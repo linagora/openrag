@@ -604,16 +604,7 @@ serves:
      (profile `queue`) `$DC --profile queue stop $SVC indexing-worker-cpu`, since it
      writes to tables the downgrade drops.
    - **Kubernetes:** the `kubectl scale` and `kubectl wait` of upgrade step 1,
-     without its `helm upgrade`. With `indexing.backend: queue`, stop the workers of
-     every lane too: they write to tables the downgrade drops. Each can take several
-     minutes to stop, and the downgrade must wait until all their pods are gone:
-
-     ```bash
-     WORKERS="app.kubernetes.io/instance=$FULLNAME,app.kubernetes.io/name in (indexing-worker-cpu,indexing-worker-gpu-marker,indexing-worker-gpu-docling)"
-     kubectl scale -n "$NS" deploy -l "$WORKERS" --replicas=0
-     kubectl wait -n "$NS" pod -l "$WORKERS" --for=delete --timeout=10m
-     ```
-
+     without its `helm upgrade`.
    - **Ray Serve:** delete the application, as in upgrade step 1.
    - **A standalone MCP server** of this release, if you run one: it writes to
      the tables the downgrade changes.
@@ -788,8 +779,8 @@ What differs on `queue`:
 - **LLM concurrency** is split between chat and indexing. See
   [LLM concurrency with `INDEXING_BACKEND=queue`](#openrag-unreleased-llm-concurrency-with-indexing_backendqueue).
 
-On Kubernetes, `indexing.backend: queue` deploys the worker of the `cpu` lane only: no worker
-reads PDFs with Marker or Docling yet. See
+On Kubernetes, `indexing.backend: queue` deploys the worker of the `cpu` lane. Those of Marker
+and Docling are off until you [turn them on](/openrag/documentation/kubernetes/#gpu-lanes). See
 [Indexing without Ray](/openrag/documentation/kubernetes/#indexing-without-ray) for the values
 it needs.
 
@@ -851,10 +842,23 @@ To move a Kubernetes deployment to `queue`:
    Ray (the chart names it), and run `helm upgrade`. It starts the API again.
 4. Check `GET /ready` and send a file, as in step 4 above.
 
-To go back, wait until no task is active with the workers still running, scale the API and
-`<release fullname>-indexing-worker-cpu` to 0, wait for their pods to be gone, then set
-`indexing.backend: ray` and run `helm upgrade`. Set `FILE_FENCES: "postgres"` in `env.config`,
-and keep `INDEXING_SECRETS_KEY`, for the jobs that may be left in the queue.
+To go back, wait until no task is active with the workers still running. Scale the API to 0 as
+in step 2, and the workers of every lane too. Each can take several minutes to stop: wait until
+all their pods are gone.
+
+```bash
+NS=<namespace>
+FULLNAME=<release fullname>
+WORKERS="app.kubernetes.io/instance=$FULLNAME,app.kubernetes.io/name in (indexing-worker-cpu,indexing-worker-gpu-marker,indexing-worker-gpu-docling)"
+kubectl scale -n "$NS" deploy -l "$WORKERS" --replicas=0
+kubectl wait -n "$NS" pod -l "$WORKERS" --for=delete --timeout=10m
+```
+
+Then set `indexing.backend: ray` and run `helm upgrade`. Set `FILE_FENCES: "postgres"` in
+`env.config`, and keep `INDEXING_SECRETS_KEY`, for the jobs that may be left in the queue.
+
+Stop the workers the same way before a database downgrade to an earlier release: they write to
+tables it drops.
 
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
 

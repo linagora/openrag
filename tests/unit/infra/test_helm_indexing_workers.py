@@ -863,7 +863,7 @@ def test_the_api_and_the_workers_use_one_database(tmp_path, name):
     assert f"openrag.extraEnv sets {name}" in _refused(tmp_path, QUEUE, {"openrag": entry})
     assert f"indexing.workers.cpu.extraEnv sets {name}" in _refused(tmp_path, QUEUE, _cpu(**entry))
     # Ray's indexing runs in the API's own pod: nothing to keep in step.
-    _render(tmp_path, {"openrag": entry})
+    _render(tmp_path, RAY, {"openrag": entry})
     pod = _pod(_render(tmp_path, QUEUE, _config(**{name: "other"})), WORKER)
     assert {"configMapRef": {"name": "openrag-env"}} in pod["containers"][0]["envFrom"]
 
@@ -885,7 +885,11 @@ def test_the_downgrade_guide_stops_the_workers_of_every_lane(tmp_path):
     labels = [deployment["metadata"]["labels"] for deployment in workers]
     assert sorted(label["app.kubernetes.io/name"] for label in labels) == sorted(names.split(","))
     assert {label["app.kubernetes.io/instance"] for label in labels} == {"openrag"}
-    assert all(d["spec"]["template"]["metadata"]["labels"].items() <= d["metadata"]["labels"].items() for d in workers)
+    # `kubectl wait` selects the pods with the same two labels.
+    for deployment in workers:
+        pod = deployment["spec"]["template"]["metadata"]["labels"]
+        for key in ("app.kubernetes.io/name", "app.kubernetes.io/instance"):
+            assert pod[key] == deployment["metadata"]["labels"][key]
 
 
 def test_the_target_down_runbook_finds_every_lanes_pods(tmp_path):
