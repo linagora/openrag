@@ -12,6 +12,7 @@ separate stage by the orchestrator — not from inside the chunker.
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Callable
 from typing import Any
@@ -29,7 +30,7 @@ from core.chunking.registry import chunking_registry
 from core.models.chunk import Chunk, ChunkType
 from core.models.document import ProcessedDocument
 from core.utils.consts import WORKBOOK_TABULAR_FORMATS, XLSX_TEXT_CONTENT_KINDS
-from core.utils.text import sanitize_text
+from core.utils.text import CodeFenceTracker, sanitize_text
 
 # Substring (case-insensitive) marking a "no useful content" image caption.
 # Detection logic mirrors the legacy chunker, which skips these elements so
@@ -148,11 +149,8 @@ _BLOCK_LINE_RE = re.compile(
     r")"
 )
 
-# A ``` / ~~~ fenced-code-block delimiter line (open or close).
-_CODE_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 
-
-def dewrap_paragraphs(text: str) -> str:
+def dewrap_paragraphs(text: str, fences: CodeFenceTracker | None = None) -> str:
     """Reflow PDF visual line-wraps so prose paragraphs sit on a single line.
 
     Backends like ``pymupdf4llm`` keep the PDF's line breaks inside a
@@ -162,10 +160,15 @@ def dewrap_paragraphs(text: str) -> str:
     paragraph breaks (blank lines) and any markdown block line (heading, list
     item, table row, code fence, blockquote, rule, page marker), which keep
     their own line. See #579.
+
+    *fences* is the code-fence state where *text* starts, advanced past it:
+    a document is read one element at a time, and an element can start inside
+    a listing that an earlier one opened.
     """
     out: list[str] = []
     paragraph: list[str] = []
-    in_fence = False
+    if fences is None:
+        fences = CodeFenceTracker()
 
     def flush() -> None:
         if paragraph:
@@ -175,12 +178,12 @@ def dewrap_paragraphs(text: str) -> str:
     for line in text.split("\n"):
         # Inside a ``` / ~~~ code fence, emit lines verbatim — never reflow, or
         # we'd destroy code indentation and line breaks.
-        if _CODE_FENCE_RE.match(line):
+        kind = fences.feed(line)
+        if kind == "fence":
             flush()
-            in_fence = not in_fence
             out.append(line)
             continue
-        if in_fence:
+        if kind == "code":
             out.append(line)
             continue
         if line.strip() == "":
@@ -469,6 +472,8 @@ class BaseChunker(ChunkingStrategy):
                 remove_zero_width_chars=True,
                 max_consecutive_newlines=2,
                 normalize_unicode=True,
+                # dewrap_paragraphs kept the code blocks verbatim for this.
+                keep_code_indentation=True,
             )
             # Markers closing the buffer label nothing. Left in, one could split
             # off with the replayed overlap, as a chunk with no new content.
@@ -478,6 +483,21 @@ class BaseChunker(ChunkingStrategy):
             # on the page of the element before it, which the leading entry gives.
             page_markers = [(-1, prev_page - 1)]
             page_markers += [(match.start(), int(match.group(1))) for match in PAGE_RE.finditer(sanitized)]
+            # Where each line of a code listing starts in `sanitized`, in order, and
+            # how wide its indentation is. The splitter strips its chunks, so a
+            # chunk that starts within that indentation has lost it: it is read
+            # back from `sanitized`. The line is found by bisection and the
+            # indentation by its recorded width, never by walking back to the line
+            # start, which costs the length of the line at every chunk of it.
+            code_line_starts: list[int] = []
+            code_indent_widths: list[int] = []
+            fences = CodeFenceTracker()
+            offset = 0
+            for line in sanitized.split("\n"):
+                if fences.feed(line) == "code":
+                    code_line_starts.append(offset)
+                    code_indent_widths.append(len(line) - len(line.lstrip()))
+                offset += len(line) + 1
             previous_start = -1
             previous_end = 0
             for text_chunk in split(sanitized):
@@ -495,23 +515,40 @@ class BaseChunker(ChunkingStrategy):
                 if not PAGE_RE.sub("", text_chunk).strip():
                     continue
                 first_word = start + _LEADING_PAGE_MARKERS_RE.match(text_chunk).end()
+                page_content = text_chunk.strip()
+                line = bisect.bisect_right(code_line_starts, start) - 1
+                if line >= 0 and 0 < start - code_line_starts[line] <= code_indent_widths[line]:
+                    indentation = sanitized[code_line_starts[line] : start]
+                    # Never at the cost of the budget: a chunk that would go
+                    # over it with these spaces stays stripped.
+                    if self.length_function(indentation + page_content) <= body_size:
+                        page_content = indentation + page_content
                 chunks.append(
                     {
                         **metadata,
-                        "page_content": text_chunk.strip(),
+                        "page_content": page_content,
                         "page": get_page_number(first_word, page_markers),
                         "chunk_type": "text",
                     }
                 )
 
+        # The fence state of the whole document. split_md_elements does not know
+        # about fences: it cuts a table or an image shown inside a listing out of
+        # it. Such an element stays a line of that listing, joined to it with a
+        # line break, so the listing never reaches a flush half open; read anew
+        # after it, its closing fence would open one over the rest of the text.
+        fences = CodeFenceTracker()
         for element in elements:
+            if fences.in_fence and buffer:
+                buffer[-1] = f"{buffer[-1]}\n{dewrap_paragraphs(element.content, fences)}"
+                continue
             # Tables/images under the inline threshold join the surrounding
             # prose instead of becoming chunks of their own; only standalone
             # elements flush what came before and take their place in order.
             if element.type not in ("table", "image") or (
                 self.length_function(element.content) <= _INLINE_ELEMENT_TOKEN_THRESHOLD
             ):
-                buffer.append(dewrap_paragraphs(element.content))
+                buffer.append(dewrap_paragraphs(element.content, fences))
                 continue
 
             flush_text()
