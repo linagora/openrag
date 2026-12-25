@@ -17,8 +17,23 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 data:
+{{- include "openrag-stack.validateIndexing" . }}
+{{- $queue := eq (include "openrag-stack.queueBackend" .) "true" }}
 {{- range $key, $value := .Values.env.config }}
+{{- /* With the queue no process reads Ray's settings, and the chart renders
+   its own values of the three others below. */}}
+{{- if not (and $queue (or (hasPrefix "RAY_" $key) (has $key (list "ENABLE_RAY_SERVE" "INDEXING_BACKEND" "FILE_FENCES")))) }}
   {{ $key }}: "{{ tpl (printf "%v" $value) $ }}"
+{{- end }}
+{{- end }}
+{{- if $queue }}
+  # indexing.backend: the API and the queue workers read the same values.
+  INDEXING_BACKEND: "queue"
+  FILE_FENCES: "postgres"
+{{- if not (hasKey .Values.env.config "AUDIOLOADER") }}
+  # The app's default loader transcribes on Ray.
+  AUDIOLOADER: "OpenAIAudioLoader"
+{{- end }}
 {{- end }}
 {{- if and .Values.ray.enabled (not (hasKey .Values.env.config "RAY_LOG_TO_STDERR")) }}
   # Workers run in the Ray pods. Ray's driver-side relay only carries lines

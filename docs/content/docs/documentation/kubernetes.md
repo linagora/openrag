@@ -287,6 +287,78 @@ default, so set `ray.automountServiceAccountToken: true` too. Upgrades follow
 [Upgrades that change the indexer generation](#upgrades-that-change-the-indexer-generation).
 See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
 
+## Indexing without Ray
+
+With `indexing.backend: queue`, uploads become jobs in PostgreSQL, and worker
+pods of their own index them. The chart renders no RayCluster and no `RAY_*`
+variable, and refuses the settings that belong to Ray. `ray` stays the default.
+To switch a running release, follow
+[the upgrade notes](/openrag/documentation/upgrading/#openrag-unreleased-indexing-without-ray):
+a plain `helm upgrade` can run both backends side by side.
+
+```yaml
+indexing:
+  backend: queue
+  workers:
+    cpu:
+      replicas: 2
+      concurrency: 4
+
+openrag:
+  resources:          # the API parses nothing: it needs no GPU
+    requests: { cpu: "1", memory: "4Gi", nvidia.com/gpu: null }
+    limits: { cpu: "2", memory: "4Gi", nvidia.com/gpu: null }
+
+env:
+  secrets:
+    INDEXING_SECRETS_KEY: "" # openssl rand -base64 32 | tr '+/' '-_'
+```
+
+The `cpu` lane is the only one the chart deploys for now. It takes every file but
+the PDFs a preset sends to the local Marker or Docling, which wait until a GPU
+worker serves their lane. Audio goes to the speech-to-text endpoint: the chart
+sets `AUDIOLOADER=OpenAIAudioLoader`.
+
+- **Volumes.** The API and the workers share the `venv` and `model-weights`
+  volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
+  The chart refuses more than one worker pod unless these are `ReadWriteMany`.
+  With `ReadWriteOnce` and one worker, it keeps the API and the worker on the same
+  node: give `openrag` and `indexing.workers.cpu` the same `nodeSelector`,
+  `tolerations` and node affinity. Otherwise the first pod can start on a node the
+  other may not use, and the other never starts. The chart refuses different
+  `nodeSelector` values, but doesn't compare the other two.
+- **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
+  `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
+  chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
+  of a rollout. A single worker therefore uses half of a budget. Shares are rounded
+  down, but a pod always gets at least 1: with a budget smaller than that number of
+  pods, the endpoint can see more calls than the budget. The API and the
+  workers divide the same values separately, so a budget both use
+  (`VLM_SEMAPHORE`) reaches its endpoint twice.
+- **PostgreSQL connections.** The chart adds up every pool at full scale and
+  refuses to render when the total exceeds `indexing.postgres.maxConnections`
+  (100, PostgreSQL's default). If your server accepts another number, set it
+  there. During a rollout, stopped workers that are still finishing their jobs
+  can briefly add to that total. The API gets the pool the chart counted:
+  `POSTGRES_POOL_MAX_SIZE` in `env.config`, or 20. The chart can't read a Secret it
+  doesn't render (`env.existingSecret` or an external provider), so a value there is
+  ignored: move it to `env.config`.
+- **Stopping.** A stopped worker gives its running jobs
+  `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
+  queue. That cleanup is bounded too: a pod is gone at most about five minutes
+  after the grace, so five and a half minutes with the default of 25 seconds.
+- **Metrics.** The ingestion metrics are on each worker's own `/metrics`, port 9464,
+  behind `METRICS_TOKEN`. Set `indexing.workers.metrics.podMonitor.enabled` (and
+  `bearerTokenFromSecret`) to have the Prometheus Operator scrape them;
+  `monitoring.bundled` does it for you. Without it the ingestion alerts cannot fire.
+
+`openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
+the API only: repeat what the workers need, such as a CA bundle, under
+`indexing.workers.cpu`. What both must agree on, such as the PostgreSQL host and
+database, goes in `env.config`: the chart refuses it in either `extraEnv`. The workers do run under `openrag.runtimeClassName`, unless
+`indexing.workers.cpu.runtimeClassName` sets another class, or `""` for the cluster's
+default.
+
 ## Uploaded files in a bucket
 
 By default uploaded files are kept on the `data` volume (`DATA_DIR`, `/app/data`),
@@ -534,8 +606,9 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
 `POSTGRES_PASSWORD`, `METRICS_TOKEN`, an API key) depends on where that Secret comes from:
 
 - **`env.secrets`** (the default `values` provider): from OpenRAG 2.3.6, a `helm upgrade`
-  that changes any of them, or `postgresql.auth.password`, rolls the API Deployment. Its pod
-  template carries a checksum of the Secret's values. With the chart of an earlier release,
+  that changes any of them, or `postgresql.auth.password`, rolls the API Deployment, and the
+  queue workers' with `indexing.backend: queue`. Their pod templates carry a checksum of the
+  Secret's values. With the chart of an earlier release,
   nothing rolls: restart the API as for `env.existingSecret` below.
 
   With the bundled PostgreSQL (`postgresql.enabled: true`), changing
@@ -569,7 +642,7 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
   Either way, connections the old pods open between the database change and the end of the
   rollout are refused.
 - **`env.secretsProvider.type: vaultStaticSecret`**: the Vault Secrets Operator rolls the
-  API Deployment itself once it has written the new value.
+  API Deployment, and the queue workers', itself once it has written the new value.
 - **`env.secretsProvider.type: externalSecret`** or **`env.existingSecret`**: the chart
   never sees the values, so nothing rolls. Once the Secret holds the new value (the External
   Secrets Operator refreshes it on its `refreshInterval`), restart the API, or run a
@@ -578,6 +651,24 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
   ```bash
   kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
   ```
+
+  With `indexing.backend: queue`, restart the workers too. They read the same Secret, and
+  would go on with the old PostgreSQL password or `METRICS_TOKEN`:
+
+  ```bash
+  kubectl rollout restart -n <release namespace> deploy/<fullname>-indexing-worker-cpu
+  ```
+
+**`INDEXING_SECRETS_KEY`** needs more than one step. It encrypts the callback tokens of the
+queued uploads: if you simply replace it, the callbacks of the jobs already queued are sent
+without their token. It takes several keys separated by commas, encrypts with the first and
+decrypts with all of them. After each change, wait until every API and worker pod has
+restarted:
+
+1. Set `<old>,<new>`, so that every pod can read both.
+2. Set `<new>,<old>`, so that new tokens use the new key.
+3. Once every job queued before the end of step 2 has finished and its callback was sent,
+   set `<new>` alone.
 
 Until it restarts, a pod keeps the value it started with: Prometheus scrapes fail with 403
 after a `METRICS_TOKEN` change. `AUTH_TOKEN` is different: the admin token is stored in the
@@ -727,7 +818,8 @@ On a cluster with no monitoring of its own, `monitoring.bundled: true` installs
 kube-prometheus-stack in the release: Prometheus Operator, Prometheus,
 Alertmanager, Grafana, node-exporter and kube-state-metrics. It also turns on the
 dashboard ConfigMaps, OpenRAG's alert rules, the API `ServiceMonitor` and, unless the API
-attaches to an external Ray cluster, the Ray `PodMonitor`:
+attaches to an external Ray cluster, the Ray `PodMonitor` (with `indexing.backend: queue`,
+the queue workers' instead):
 
 ```yaml
 monitoring:
@@ -1035,6 +1127,19 @@ rules match them. Ray's own `ray_*` metrics keep their names. Milvus already exp
 mixcoord, datanode, querynode, streamingnode); only its `ServiceMonitor` is new.
 None of the three endpoints authenticates, so none is routed through the Ingress.
 
+With `indexing.backend: queue` there is no Ray to scrape. Replace the `ray` block with
+the workers' `PodMonitor`, which `networkPolicy.metricsFrom` covers as well:
+
+```yaml
+indexing:
+  workers:
+    metrics:
+      podMonitor:
+        enabled: true
+        labels: { release: <Prometheus release name> }
+        bearerTokenFromSecret: true                  # sends env.secrets.METRICS_TOKEN
+```
+
 The Postgres exporter signs in as the `postgres` superuser, with the password in
 the sub-chart's Secret. Unless `postgresql.auth.postgresPassword` or
 `postgresql.auth.existingSecret` sets that password, the sub-chart generates it
@@ -1068,11 +1173,11 @@ Three things can go wrong without failing the install:
   whole Ray cluster, so leave it for a maintenance window:
   `kubectl delete pod -n <release namespace> -l ray.io/cluster=<RayCluster name>,ray.io/node-type=head`.
 
-Once enabled, this should return 1 for every Ray node, the Postgres pod and the
-five Milvus pods:
+Once enabled, this should return 1 for every Ray node or queue worker, the Postgres
+pod and the five Milvus pods:
 
 ```promql
-up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|postgresql|milvus).*"}
+up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|indexing-worker|postgresql|milvus).*"}
 ```
 
 ### What to watch
