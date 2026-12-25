@@ -289,16 +289,14 @@ See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
 
 ## Indexing without Ray
 
-:::caution
-Not usable yet: the API refuses to start with `INDEXING_BACKEND=queue`. The chart
-can already render it.
-:::
-
 With `indexing.backend: queue`, uploads become jobs in PostgreSQL, and worker
 pods of their own index them. The chart renders no RayCluster and sets no `RAY_*`
 variable, and refuses the settings that belong to Ray. In an `extraEnv` list, it
 refuses only `RAY_ADDRESS` and `ENABLE_RAY_SERVE`: the pods get any other `RAY_*`
 variable you put there. `ray` stays the default.
+To switch a running release, follow
+[the upgrade notes](/openrag/documentation/upgrading/#openrag-unreleased-indexing-without-ray):
+a plain `helm upgrade` can run both backends side by side.
 
 ```yaml
 indexing:
@@ -374,9 +372,10 @@ other `nvidia.com/` resource, out of `openrag.resources`, even if you set it the
 
 `openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
 the API only: repeat what the workers need, such as a CA bundle, under
-`indexing.workers.cpu` and each GPU lane you run. The workers do run under
-`openrag.runtimeClassName`, unless their lane's `runtimeClassName` sets another class,
-or `""` for the cluster's default.
+`indexing.workers.cpu` and each GPU lane you run. What they must all agree on, such as
+the PostgreSQL host and database, goes in `env.config`: the chart refuses it in any
+`extraEnv`. The workers do run under `openrag.runtimeClassName`, unless their lane's
+`runtimeClassName` sets another class, or `""` for the cluster's default.
 
 ### GPU lanes
 

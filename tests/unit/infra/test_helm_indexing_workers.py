@@ -856,6 +856,18 @@ def test_the_queue_refuses(tmp_path, values, named):
     assert named in _refused(tmp_path, QUEUE, *(values if isinstance(values, list) else [values]))
 
 
+@pytest.mark.parametrize("name", ["POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DATABASE", "VDB_COLLECTION_NAME"])
+def test_the_api_and_the_workers_use_one_database(tmp_path, name):
+    """On another database, a worker never sees the jobs the API queues."""
+    entry = {"extraEnv": [{"name": name, "value": "other"}]}
+    assert f"openrag.extraEnv sets {name}" in _refused(tmp_path, QUEUE, {"openrag": entry})
+    assert f"indexing.workers.cpu.extraEnv sets {name}" in _refused(tmp_path, QUEUE, _cpu(**entry))
+    # Ray's indexing runs in the API's own pod: nothing to keep in step.
+    _render(tmp_path, {"openrag": entry})
+    pod = _pod(_render(tmp_path, QUEUE, _config(**{name: "other"})), WORKER)
+    assert {"configMapRef": {"name": "openrag-env"}} in pod["containers"][0]["envFrom"]
+
+
 @pytest.mark.parametrize("source", ["config", "secrets"])
 @pytest.mark.parametrize("value", ["true", "True", "1", "yes", "ON"])
 def test_ray_serve_is_refused_with_the_queue(tmp_path, source, value):
