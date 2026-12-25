@@ -279,7 +279,7 @@ groups:
         # A longer window keeps it up between sporadic hits. It still cannot
         # distinguish the two — see the runbook.
         #
-        # openrag_retrieval_stale_chunks_dropped_total (chunks of an older version
+        # openrag_retrieval_stale_chunks_dropped_total (chunks of a different version
         # of a file the catalog does know) is deliberately NOT in this rule. A
         # replace that succeeds still drops some for a moment: the new version's
         # chunks until its catalog commit (the catalog doesn't carry their stamp
