@@ -778,6 +778,9 @@ With indexing.backend queue:
   app skips for its own default, Ray's.
 - the settings the chart computes per pod, or renders for all of them, set in
   an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
+- what names the jobs' database, set in an extraEnv list: the workers would poll
+  another one than the API queues in. VDB_COLLECTION_NAME is part of it: the
+  database is named after it when POSTGRES_DATABASE is unset.
 - the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
 - a count or a duration that is not a whole number, which would render as 0.
 - a CPU lane without a pod, a worker concurrency below 1, and a Postgres pool
@@ -833,7 +836,7 @@ With indexing.backend queue:
 {{- end -}}
 {{- end -}}
 {{- range $entry := .Values.openrag.extraEnv | default list -}}
-{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC") -}}
+{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_HOST" "POSTGRES_PORT" "POSTGRES_DATABASE" "VDB_COLLECTION_NAME") -}}
 {{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it; what they share goes in env.config or the env Secret." $entry.name) -}}
 {{- end -}}
 {{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
@@ -852,7 +855,7 @@ With indexing.backend queue:
 {{- $connections := mul (include "openrag-stack.queueApiPods" . | int) (int $apiPool) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
-{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
+{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_HOST" "POSTGRES_PORT" "POSTGRES_DATABASE" "VDB_COLLECTION_NAME" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
 {{- if lt (int .Values.indexing.workers.shutdownGraceSeconds) 0 -}}
 {{- fail (printf "indexing.workers.shutdownGraceSeconds is %v; set 0 or more." .Values.indexing.workers.shutdownGraceSeconds) -}}
 {{- end -}}

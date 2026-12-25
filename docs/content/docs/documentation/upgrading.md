@@ -779,7 +779,10 @@ What differs on `queue`:
 - **LLM concurrency** is split between chat and indexing. See
   [LLM concurrency with `INDEXING_BACKEND=queue`](#openrag-unreleased-llm-concurrency-with-indexing_backendqueue).
 
-The Helm chart does not deploy queue workers yet: keep `ray` on Kubernetes.
+On Kubernetes, `indexing.backend: queue` deploys the worker of the `cpu` lane only: no worker
+reads PDFs with Marker or Docling yet. See
+[Indexing without Ray](/openrag/documentation/kubernetes/#indexing-without-ray) for the values
+it needs.
 
 To move a Docker Compose deployment to `queue`, from `infra/compose/`:
 
@@ -820,6 +823,29 @@ on a CPU deployment). Keep `FILE_FENCES=postgres`
 and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
 count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
 callbacks. See `INDEXING_BACKEND` in `env_vars.md`.
+
+To move a Kubernetes deployment to `queue`:
+
+1. Stop sending files, and wait until no indexing task is active, as in step 1 above.
+2. Stop the API, and wait until its pods are gone. With `ReadWriteMany` volumes, `helm upgrade`
+   alone starts the new pods beside the old ones, and an API still on `ray` next to one on
+   `queue` loses its tasks that take over 5 minutes.
+
+   ```bash
+   kubectl scale -n <namespace> deploy/<release fullname>-openrag --replicas=0
+   kubectl wait -n <namespace> pod --for=delete --timeout=10m \
+     -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance=<release fullname>
+   ```
+
+   Under Ray Serve, the API runs on the Ray cluster: delete the application too.
+3. Set `indexing.backend: queue` and `env.secrets.INDEXING_SECRETS_KEY`, remove what belongs to
+   Ray (the chart names it), and run `helm upgrade`. It starts the API again.
+4. Check `GET /ready` and send a file, as in step 4 above.
+
+To go back, wait until no task is active with the workers still running, scale the API and
+`<release fullname>-indexing-worker-cpu` to 0, wait for their pods to be gone, then set
+`indexing.backend: ray` and run `helm upgrade`. Set `FILE_FENCES: "postgres"` in `env.config`,
+and keep `INDEXING_SECRETS_KEY`, for the jobs that may be left in the queue.
 
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
 
