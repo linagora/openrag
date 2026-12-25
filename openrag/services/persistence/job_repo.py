@@ -60,10 +60,12 @@ from core.ports.job_repo import (
     QueueLaneStats,
     QueueSettleOutcome,
     QueueSweepResult,
+    RayCallbackClaim,
     UnservedFailResult,
 )
 from core.utils.exceptions import (
     AuthError,
+    ConfigError,
     ConflictError,
     FileFenceLostError,
     OpenRAGError,
@@ -72,7 +74,14 @@ from core.utils.exceptions import (
 )
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
-from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE, POISON, UNEXPECTED, Failure, failure_for_code
+from core.utils.failure_kind import (
+    DEPENDENCY_UNAVAILABLE,
+    INTERRUPTED,
+    POISON,
+    UNEXPECTED,
+    Failure,
+    failure_for_code,
+)
 from core.utils.logging import get_logger
 from cryptography.fernet import InvalidToken
 from services.persistence.errors import session_closed, translate_postgres_error, translates_postgres_errors
@@ -97,6 +106,18 @@ _COLUMNS = (
 )
 _QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
+
+# SQL: the payload of a Ray task failed for want of a worker, marked as owing
+# the callback its dispatch kept (record_ray_callback), if it kept one. Only the
+# statements that fail such a task set it, so claim_ray_failure_callbacks never
+# takes a task its own worker failed, which sent its callback itself.
+_RAY_CALLBACK_DUE = """CASE WHEN payload ? 'callback_url' THEN payload || '{"callback_due": true}' ELSE payload END"""
+# A Ray task's failure callback goes out within this of the failure, or never:
+# later, the client has most likely stopped waiting, and a stale error would
+# only mislead it. Past it, a URL and a token still kept on a settled row (an
+# owed callback no one sent, or what a settle left behind) are dropped, as the
+# queue drops a token its sender left after an hour.
+_RAY_FAILURE_CALLBACK_MAX_AGE = timedelta(hours=1)
 
 
 def _replace_behind_a_fence(job: str, terminal_statuses: str) -> str:
@@ -2636,7 +2657,141 @@ class PgJobRepository(JobRepository):
         )
         return cleared is not None
 
-    async def upsert_job(self, job: IndexationJob) -> IndexationJob:
+    async def record_ray_callback(
+        self,
+        job_id: str,
+        *,
+        callback_url: str,
+        callback_token: str | None,
+        metadata: dict[str, Any],
+    ) -> bool:
+        kept: dict[str, Any] = {"callback_url": callback_url, "callback_metadata": metadata}
+        if callback_token is not None:
+            # Before the statement: without a key this raises, and nothing is kept.
+            kept["callback_token_encrypted"] = queue_callback_cipher().encrypt(callback_token.encode()).decode()
+        recorded = await self.pool.fetchval(
+            """
+            UPDATE jobs SET payload = COALESCE(payload, '{}'::jsonb) || $2::jsonb
+             WHERE id = $1 AND lane IS NULL AND status <> ALL($3::text[])
+            RETURNING 1
+            """,
+            job_id,
+            # The same JSON asyncpg writes: a value it can't encode fails here, not in the statement.
+            json.loads(json.dumps(kept, allow_nan=False)),
+            _TERMINAL_STATUSES,
+        )
+        return recorded is not None
+
+    async def claim_ray_failure_callbacks(self, *, limit: int = 32) -> RayCallbackClaim:
+        if limit <= 0:
+            raise ValueError("limit must be positive.")
+        rows = await self.pool.fetch(
+            """
+            WITH taken AS (
+                SELECT id, partition, file_id, error_code, payload, created_at,
+                       payload ? 'callback_due' AND completed_at > clock_timestamp() - $2::interval AS fresh
+                  FROM jobs
+                 -- The predicate of ix_jobs_ray_callback: a due row keeps its
+                 -- URL until claimed (only a kept one is marked due).
+                 WHERE lane IS NULL AND payload ? 'callback_url'
+                   AND status = ANY($3::text[])
+                   -- callback_due is set only for a task failed with no worker
+                   -- to send its callback; one its worker failed sent its own.
+                   -- A URL on any other settled row is a leftover (an earlier
+                   -- release's settle, a rollback): it goes once stale.
+                   AND (payload ? 'callback_due' OR completed_at < clock_timestamp() - $2::interval)
+                 ORDER BY completed_at, id
+                 LIMIT $1
+                 -- Every sweeper (API replicas, queue workers) and the tracker
+                 -- may claim at once: each row goes to one.
+                   FOR UPDATE SKIP LOCKED
+            ),
+            claimed AS (
+                UPDATE jobs
+                   SET payload = (jobs.payload - ARRAY['callback_url', 'callback_token_encrypted',
+                                                       'callback_metadata', 'callback_due'])
+                                 || '{"callback_done": true}'
+                  FROM taken WHERE jobs.id = taken.id AND jobs.payload ? 'callback_url'
+                RETURNING jobs.id
+            )
+            -- What taken read, before the update dropped it: what the send needs.
+            SELECT taken.id, taken.partition, taken.file_id, taken.error_code, taken.payload,
+                   taken.fresh AND NOT EXISTS (
+                       -- The client uploaded the file again since: that task
+                       -- tells it how this one ended, and an error now would
+                       -- read as that one's.
+                       SELECT 1 FROM jobs newer
+                        WHERE newer.partition = taken.partition AND newer.file_id = taken.file_id
+                          AND newer.created_at > taken.created_at
+                   ) AS send
+              FROM taken JOIN claimed ON claimed.id = taken.id
+             ORDER BY taken.id
+            """,
+            limit,
+            _RAY_FAILURE_CALLBACK_MAX_AGE,
+            _TERMINAL_STATUSES,
+        )
+        callbacks: list[QueueCallback] = []
+        for row in rows:
+            if not row["send"]:
+                continue
+            # Per row: the claim has committed, so one malformed row must not
+            # cost the rest of the batch their callback.
+            try:
+                callback = self._ray_failure_callback(row)
+            except Exception as exc:  # noqa: BLE001 - its claim already gave up on it
+                logger.warning(
+                    "Ray task's failure callback could not be read; not sent",
+                    job_id=row["id"],
+                    error_type=type(exc).__name__,
+                )
+                continue
+            if callback is not None:
+                callbacks.append(callback)
+        return RayCallbackClaim(claimed=len(rows), callbacks=callbacks)
+
+    @staticmethod
+    def _ray_failure_callback(row: asyncpg.Record) -> QueueCallback | None:
+        payload = row["payload"] or {}
+        callback_url = payload.get("callback_url")
+        if not callback_url or row["file_id"] is None:
+            return None
+        token: str | None = None
+        encrypted = payload.get("callback_token_encrypted")
+        if encrypted is not None:
+            try:
+                token = queue_callback_cipher().decrypt(encrypted.encode()).decode()
+            except (InvalidToken, ConfigError):
+                # Its key was rotated out, or this process has none: send
+                # without credentials rather than not at all, as a queue
+                # job's callback is.
+                logger.warning("Ray task's callback token could not be decrypted; sending without it", job_id=row["id"])
+        metadata = payload.get("callback_metadata")
+        return QueueCallback(
+            job_id=row["id"],
+            callback_url=callback_url,
+            partition=row["partition"],
+            file_id=row["file_id"],
+            status="error",
+            metadata=metadata if isinstance(metadata, dict) else {},
+            callback_token=token,
+            failure=failure_for_code(row["error_code"] or UNEXPECTED),
+        )
+
+    async def drop_ray_callback(self, job_id: str) -> bool:
+        dropped = await self.pool.fetchval(
+            """
+            UPDATE jobs
+               SET payload = payload - ARRAY['callback_url', 'callback_token_encrypted',
+                                             'callback_metadata', 'callback_due']
+             WHERE id = $1 AND lane IS NULL AND payload ?| ARRAY['callback_url', 'callback_due']
+            RETURNING 1
+            """,
+            job_id,
+        )
+        return dropped is not None
+
+    async def upsert_job(self, job: IndexationJob, *, owes_failure_callback: bool = False) -> IndexationJob:
         if job.lane is not None:
             raise ValueError("Queue jobs must be written through enqueue")
 
@@ -2680,6 +2835,39 @@ class PgJobRepository(JobRepository):
                     WHEN jobs.stage_tracking_version = 1 OR EXCLUDED.stage_tracking_version = 1 THEN 1
                     ELSE COALESCE(jobs.stage_tracking_version, EXCLUDED.stage_tracking_version)
                 END,
+                -- The write that settles the task drops the callback the dispatch
+                -- kept (record_ray_callback): its worker sends its own, and a URL
+                -- or a token must not outlive their use. A new row has no payload.
+                -- A row already failed for want of a worker keeps what that
+                -- failure owes (claim_ray_failure_callbacks), but for a late
+                -- COMPLETED or CANCELLED report: the worker was alive after all
+                -- and sent its success callback, or a cancel that sends none won,
+                -- so an error callback not yet sent would contradict it. A late
+                -- FAILED report keeps it: it doesn't show a callback went out (the
+                -- tracker also writes failures no worker reported), and a worker
+                -- that did send one dropped it first (drop_ray_callback).
+                -- A failure the task-state actor decided ($14) had no worker to
+                -- send anything: that settle owes the kept callback instead.
+                payload = CASE
+                    WHEN $14::boolean AND jobs.status <> ALL($13::text[]) AND EXCLUDED.status = 'FAILED'
+                    THEN CASE WHEN jobs.payload ? 'callback_url'
+                              THEN jobs.payload || '{{"callback_due": true}}'
+                              ELSE jobs.payload END
+                    WHEN jobs.status <> ALL($13::text[]) AND EXCLUDED.status = ANY($13::text[])
+                    THEN jobs.payload - ARRAY['callback_url', 'callback_token_encrypted', 'callback_metadata']
+                    WHEN jobs.status = 'FAILED' AND EXCLUDED.status IN ('COMPLETED', 'CANCELLED')
+                    THEN jobs.payload - ARRAY['callback_url', 'callback_token_encrypted', 'callback_metadata',
+                                              'callback_due']
+                    ELSE jobs.payload
+                END,
+                -- The code that failure's callback carries, by the rule of
+                -- fail_orphaned_jobs: a row still QUEUED had no worker start it.
+                -- The worker-reported failures keep theirs unset, as before.
+                error_code = CASE
+                    WHEN $14::boolean AND jobs.status <> ALL($13::text[]) AND EXCLUDED.status = 'FAILED'
+                    THEN CASE WHEN jobs.status = 'QUEUED' THEN $15::text ELSE $16::text END
+                    ELSE jobs.error_code
+                END,
                 -- First stamp wins: a retried transition must not restart the
                 -- clock queue wait is measured against.
                 started_at = COALESCE(jobs.started_at, EXCLUDED.started_at),
@@ -2709,6 +2897,9 @@ class PgJobRepository(JobRepository):
             job.filename,
             job.stage_tracking_version,
             _TERMINAL_STATUSES,
+            owes_failure_callback,
+            INTERRUPTED,
+            UNEXPECTED,
         )
         if row is None:
             raise ValueError("Queue jobs must be written through enqueue")
@@ -3427,10 +3618,22 @@ class PgJobRepository(JobRepository):
 
     async def fail_orphaned_jobs(self, *, active_ids: list[str], error: str, before: datetime) -> int:
         return await self.pool.fetchval(
-            """
+            f"""
             WITH failed AS (
                 UPDATE jobs
-                SET status = 'FAILED', error = $1, error_reason = $1, completed_at = now(), updated_at = now()
+                SET status = 'FAILED', error = $1, error_reason = $1,
+                    -- By the status the restart found (the row's, before this
+                    -- update). Still QUEUED: as far as we know no worker had
+                    -- started it, so a resend can succeed.
+                    -- Close to, not proof of, "never started": the SERIALIZING
+                    -- write is best effort, so a worker may have begun without
+                    -- recording it. Any later status: as a dead worker's
+                    -- failure (classify_failure), the file may be what killed
+                    -- it, an out-of-memory kill most of all, so a resend is not
+                    -- known to be safe.
+                    error_code = CASE WHEN status = 'QUEUED' THEN $5::text ELSE $6::text END,
+                    payload = {_RAY_CALLBACK_DUE},
+                    completed_at = now(), updated_at = now()
                 WHERE lane IS NULL
                   AND status <> ALL($2::text[])
                   AND id <> ALL($3::text[])
@@ -3443,6 +3646,8 @@ class PgJobRepository(JobRepository):
             _TERMINAL_STATUSES,
             list(active_ids),
             before,
+            INTERRUPTED,
+            UNEXPECTED,
         )
 
     async def fail_abandoned_ray_jobs(self, *, error: str, before: datetime, limit: int = 100) -> int:
@@ -3482,9 +3687,10 @@ class PgJobRepository(JobRepository):
         if await self._holds_live_fence(connection, job["partition"], job["file_id"], job["id"]):
             return False
         row = await connection.fetchval(
-            """
+            f"""
             UPDATE jobs
                SET status = 'FAILED', error = $2, error_reason = $2, error_code = $5::text,
+                   payload = {_RAY_CALLBACK_DUE},
                    completed_at = now(), updated_at = now()
              WHERE id = $1 AND lane IS NULL AND status <> ALL($3::text[]) AND updated_at < $4
                AND id IN (SELECT id FROM jobs WHERE id = $1 FOR UPDATE SKIP LOCKED)

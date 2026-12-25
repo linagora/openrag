@@ -501,6 +501,7 @@ def test_legacy_task_completion_tracker_is_replaced_before_recovery(monkeypatch)
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -535,6 +536,7 @@ def test_task_completion_tracker_without_durable_history_is_replaced(monkeypatch
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -566,6 +568,7 @@ def test_task_completion_tracker_without_degraded_history_capability_is_replaced
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -598,6 +601,7 @@ def test_task_completion_tracker_without_error_reason_history_is_replaced(monkey
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -621,6 +625,7 @@ def test_task_completion_tracker_without_interrupted_stage_history_is_replaced(m
         supports_degraded_stage_history=SimpleNamespace(remote=Mock(return_value="degradation-capability-ref")),
         supports_error_reason_history=SimpleNamespace(remote=Mock(return_value="error-reason-capability-ref")),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -632,6 +637,7 @@ def test_task_completion_tracker_without_interrupted_stage_history_is_replaced(m
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -669,6 +675,7 @@ def test_task_completion_tracker_without_file_slot_release_is_replaced(monkeypat
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_ray_failure_callbacks=SimpleNamespace(remote=Mock(return_value="ray-failure-callbacks-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -684,6 +691,65 @@ def test_task_completion_tracker_without_file_slot_release_is_replaced(monkeypat
     assert bootstrap.get_task_completion_tracker() is replacement
     kill.assert_called_once_with(legacy, no_restart=True)
     legacy.recover.remote.assert_not_called()
+
+
+def test_task_completion_tracker_without_ray_failure_callbacks_is_replaced(monkeypatch):
+    # A tracker from before #1535, left detached on a Ray cluster that outlives
+    # the upgrade, fails a restart's orphans but never sends their callbacks.
+    capabilities = {
+        "supports_cancellation_recovery": "capability-ref",
+        "supports_degraded_stage_history": "degradation-capability-ref",
+        "supports_error_reason_history": "error-reason-capability-ref",
+        "supports_interrupted_stage_history": "interrupted-stage-capability-ref",
+        "supports_file_slot_release": "file-slot-capability-ref",
+    }
+
+    def tracker(**extra):
+        methods = {
+            name: SimpleNamespace(remote=Mock(return_value=ref)) for name, ref in {**capabilities, **extra}.items()
+        }
+        return SimpleNamespace(
+            **methods, reconcile_jobs=SimpleNamespace(remote=Mock()), recover=SimpleNamespace(remote=Mock())
+        )
+
+    legacy = tracker()
+    replacement = tracker(supports_ray_failure_callbacks="ray-failure-callbacks-ref")
+    get_or_create = Mock(side_effect=[legacy, replacement])
+    kill = Mock()
+
+    monkeypatch.setattr(bootstrap, "actor_creation_map", {})
+    monkeypatch.setattr(bootstrap, "get_or_create_actor", get_or_create)
+    monkeypatch.setattr(ray, "kill", kill)
+    monkeypatch.setattr(ray, "get", Mock(return_value=True))
+    monkeypatch.setattr(ray, "get_actor", Mock(side_effect=ValueError("actor removed")))
+
+    assert bootstrap.get_task_completion_tracker() is replacement
+    kill.assert_called_once_with(legacy, no_restart=True)
+    legacy.recover.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_tracker_listing_its_methods_is_refused_without_ray_failure_callbacks(monkeypatch, listed):
+    """Every capability answers True: only the listed names decide."""
+
+    capabilities = (
+        "supports_cancellation_recovery",
+        "supports_degraded_stage_history",
+        "supports_error_reason_history",
+        "supports_interrupted_stage_history",
+        "supports_file_slot_release",
+        "supports_ray_failure_callbacks",
+    )
+    methods = {name: SimpleNamespace(remote=Mock(return_value=f"{name}-ref")) for name in capabilities}
+    names = (*capabilities, "reconcile_jobs")
+    if not listed:
+        # An earlier tracker lists what it has; a handle may still resolve the
+        # attribute, so the list is what tells.
+        names = tuple(name for name in names if name != "supports_ray_failure_callbacks")
+    tracker = SimpleNamespace(**methods, reconcile_jobs=SimpleNamespace(remote=Mock()), _ray_actor_method_names=names)
+    monkeypatch.setattr(ray, "get", Mock(return_value=True))
+
+    assert bootstrap._supports_task_completion_recovery(tracker) is listed
 
 
 @pytest.mark.parametrize(

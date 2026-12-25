@@ -400,8 +400,29 @@ keys off the return value of `set_failed_if_not_cancelled` and the pool's pre-fl
 `Exception`, not `BaseException`.
 
 **Not guaranteed:** delivery. The send is awaited on the worker's slot, so a blackholing target costs
-up to 5 s of indexing throughput per file, and an actor lost before the task settles notifies
-nothing at all. Clients keep a timeout and fall back to polling the task-status URL.
+up to 5 s of indexing throughput per file. A Ray task that fails with no worker to tell the client
+notifies only through its row (#1535): the dispatch keeps the callback in `jobs.payload`
+(`record_ray_callback`, before the submit; the token Fernet-encrypted, kept only with
+`INDEXING_SECRETS_KEY` set). `fail_orphaned_jobs` (a restart: `interrupted`, retryable, for a row
+still `QUEUED`, else `unexpected`, as a dead worker: the file may have killed it),
+`fail_abandoned_ray_jobs` (a switch to the queue), and the tracker's settle of a failure the
+`TaskStateManager` decided itself (`STALE_REFLESS_TASK_ERROR`, `ABANDONED_QUEUED_TASK_ERROR`:
+`upsert_job(owes_failure_callback=True)`, same codes; except one failed by a delete, which sends
+nothing: its `error_reason` is `STALE_REFLESS_DELETED_TASK_REASON`, the error stays the one fencing
+keys on) mark it `callback_due` in the statement that fails the task. Only those: a worker from an
+earlier release doesn't drop the kept callback before sending its own, so owing it on every
+`FAILED` settle would notify twice.
+`services/workers/ray_failure_callbacks.py`, run by the tracker's reconcile and the queue sweeper,
+claims each once (`claim_ray_failure_callbacks`, which drops the URL and token, oldest first, on the
+partial index `ix_jobs_ray_callback`) and sends it. The claim drops unsent a callback owed for over
+an hour (`_RAY_FAILURE_CALLBACK_MAX_AGE`), one whose file has a newer `jobs` row, and a URL or token
+left on a row settled over an hour ago (an earlier release's settle). `RayTaskState` (before its
+worker sends) and the pool's own failure report (`_report_task_failure`, before it sends) drop it
+(`drop_ray_callback`); the settling `upsert_job` drops it too, and a late `COMPLETED`/`CANCELLED`
+report on an orphan drops the error it still owed. Rare duplicates remain (a restart between a
+worker's send and its settle when the drop failed or an older worker sent). The tracker's
+`supports_ray_failure_callbacks` makes bootstrap replace an older detached tracker. Clients keep a
+timeout and fall back to polling the task-status URL.
 
 `callback_url` is checked against the SSRF guard (`is_safe_url`) in the router and again in the
 sender. The literal check covers the scheme, loopback/private/link-local and reserved addresses,

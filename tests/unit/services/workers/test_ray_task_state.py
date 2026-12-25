@@ -21,15 +21,23 @@ def _actor(**methods: AsyncMock) -> SimpleNamespace:
 
 
 class _Jobs:
-    def __init__(self, *, raises: bool = False) -> None:
+    def __init__(self, *, raises: bool = False, drop_raises: bool = False) -> None:
         self.saved: list[Any] = []
+        self.dropped: list[str] = []
         self._raises = raises
+        self._drop_raises = drop_raises
 
     async def upsert_job(self, job: Any) -> Any:
         if self._raises:
             raise RuntimeError("postgres is down")
         self.saved.append(job)
         return job
+
+    async def drop_ray_callback(self, job_id: str) -> bool:
+        if self._drop_raises:
+            raise RuntimeError("postgres is down")
+        self.dropped.append(job_id)
+        return True
 
 
 @pytest.fixture
@@ -171,3 +179,61 @@ async def test_an_unreachable_actor_still_has_the_client_told_of_a_failure(monke
     assert await state.fail(TASK, FAILURE, "tb", "reason") is True
     with pytest.raises(RuntimeError, match="did not recover"):
         await state.start(TASK)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "dropped"),
+    # Any other answer is "rejected": the worker fails the run, and that failure drops it if due.
+    [("completed", ["t1"]), ("missing", ["t1"]), ("cancelled", []), ("rejected", []), (None, [])],
+)
+async def test_a_completion_that_sends_its_callback_drops_the_kept_one_first(retried, answer, dropped) -> None:
+    """#1535: else a restart before the settle's write would send the client a second callback."""
+    jobs = _Jobs()
+    state = RayTaskState(_actor(complete_with_degraded_stages=AsyncMock(return_value=answer)), job_repo=jobs)
+
+    await state.complete(TASK, [])
+
+    assert jobs.dropped == dropped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("due", "dropped"), [(True, ["t1"]), (False, [])])
+async def test_a_failure_whose_callback_is_due_drops_the_kept_one_first(retried, due, dropped) -> None:
+    jobs = _Jobs()
+    state = RayTaskState(_actor(set_failed_if_not_cancelled=AsyncMock(return_value=due)), job_repo=jobs)
+
+    assert await state.fail(TASK, FAILURE, "tb", "reason") is due
+
+    assert jobs.dropped == dropped
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_unreachable_actor_could_not_record_still_drops_the_kept_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its callback is due regardless, so the worker sends it: a restart must not send a second."""
+
+    async def unreachable(submit, task_description: str = ""):
+        raise RuntimeError("Worker service did not recover in time")
+
+    monkeypatch.setattr("services.workers.ray_task_state.retry_idempotent_ray_actor_method", unreachable)
+    jobs = _Jobs()
+    state = RayTaskState(_actor(set_failed_if_not_cancelled=AsyncMock()), job_repo=jobs)
+
+    assert await state.fail(TASK, FAILURE, "tb", "reason") is True
+    assert jobs.dropped == ["t1"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_drop_does_not_stop_the_callback(retried) -> None:
+    """It costs at most a duplicate callback after a restart."""
+    jobs = _Jobs(drop_raises=True)
+    complete = AsyncMock(return_value="completed")
+    fail = AsyncMock(return_value=True)
+    state = RayTaskState(
+        _actor(complete_with_degraded_stages=complete, set_failed_if_not_cancelled=fail), job_repo=jobs
+    )
+
+    assert await state.complete(TASK, []) == "completed"
+    assert await state.fail(TASK, FAILURE, "tb", "reason") is True

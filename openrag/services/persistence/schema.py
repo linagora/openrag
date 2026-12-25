@@ -523,6 +523,15 @@ jobs = Table(
         "completed_at",
         postgresql_where=text("lane IS NOT NULL AND payload ? 'callback_token_encrypted'"),
     ),
+    # Ray rows keeping a callback (#1535): the owed ones claim_ray_failure_callbacks
+    # sends, oldest first, and the stale ones it drops. Few at any time: the
+    # settle, the claim or the worker drops the URL.
+    Index(
+        "ix_jobs_ray_callback",
+        "completed_at",
+        "id",
+        postgresql_where=text("lane IS NULL AND payload ? 'callback_url'"),
+    ),
     Index("ix_jobs_queue_vector_removal", "id", postgresql_where=text("vector_removal_pending")),
     # A partition's unfinished queue jobs, for P7's per-partition limit.
     Index(

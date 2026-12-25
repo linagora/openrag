@@ -463,6 +463,184 @@ async def test_fail_orphaned_jobs_skips_settled_rows_and_live_tasks():
     assert "completed_at = now()" in query
     assert params[2] == ["task-9"]
     assert params[3] == cutoff
+    # By the status the restart found (#1535): QUEUED, no worker had started
+    # it, so a retryable code; any later one, the file may have killed it.
+    assert "error_code = CASE WHEN status = 'QUEUED' THEN $5::text ELSE $6::text END" in query
+    assert (params[4], params[5]) == ("interrupted", "unexpected")
+    assert """payload || '{"callback_due": true}'""" in query
+
+
+@pytest.mark.asyncio
+async def test_upsert_job_drops_the_kept_callback_only_with_the_write_that_settles_the_task():
+    pool = _FakePool(fetchrow=_row(status="COMPLETED"))
+
+    await _repo(pool).upsert_job(IndexationJob(id="task-1", status=DocumentStatus.COMPLETED))
+
+    query, _ = pool.calls[0]
+    assert "WHEN jobs.status <> ALL($13::text[]) AND EXCLUDED.status = ANY($13::text[])" in query
+    assert "jobs.payload - ARRAY['callback_url', 'callback_token_encrypted', 'callback_metadata']" in query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owed", [True, False])
+async def test_upsert_job_owes_the_kept_callback_only_when_told(owed):
+    """The settle of a failure no worker reported marks the callback due, coded as fail_orphaned_jobs codes it."""
+    pool = _FakePool(fetchrow=_row(status="FAILED"))
+
+    await _repo(pool).upsert_job(IndexationJob(id="task-1", status=DocumentStatus.FAILED), owes_failure_callback=owed)
+
+    query, params = pool.calls[0]
+    compact = " ".join(query.split())
+    owes = "WHEN $14::boolean AND jobs.status <> ALL($13::text[]) AND EXCLUDED.status = 'FAILED'"
+    # Tested before the settle's drop, which would otherwise win.
+    assert compact.index(owes) < compact.index("WHEN jobs.status <> ALL($13::text[]) AND EXCLUDED.status = ANY(")
+    assert """THEN jobs.payload || '{"callback_due": true}'""" in compact
+    assert "THEN CASE WHEN jobs.status = 'QUEUED' THEN $15::text ELSE $16::text END ELSE jobs.error_code" in compact
+    assert params[13:] == (owed, "interrupted", "unexpected")
+
+
+@pytest.fixture
+def callback_key(monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+
+@pytest.mark.asyncio
+async def test_record_ray_callback_encrypts_the_token(callback_key):
+    from services.persistence.queue_callback import queue_callback_cipher
+
+    pool = _FakePool(fetchval=1)
+
+    assert await _repo(pool).record_ray_callback(
+        "task-1", callback_url="https://client.example/cb", callback_token="client-secret", metadata={"doc_rev": "7"}
+    )
+
+    query, params = pool.calls[0]
+    assert "lane IS NULL AND status <> ALL($3::text[])" in query
+    kept = params[1]
+    assert (kept["callback_url"], kept["callback_metadata"]) == ("https://client.example/cb", {"doc_rev": "7"})
+    assert "client-secret" not in str(kept)
+    assert queue_callback_cipher().decrypt(kept["callback_token_encrypted"].encode()).decode() == "client-secret"
+
+
+@pytest.mark.asyncio
+async def test_record_ray_callback_without_a_token_keeps_the_url_alone(monkeypatch):
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    pool = _FakePool(fetchval=None)
+
+    # None: the row is settled, a queue job's, or gone.
+    assert not await _repo(pool).record_ray_callback(
+        "task-1", callback_url="https://client.example/cb", callback_token=None, metadata={}
+    )
+
+    _, params = pool.calls[0]
+    assert "callback_token_encrypted" not in params[1]
+
+
+def _due_row(job_id="task-1", *, error_code="unexpected", send=True, **payload):
+    return {
+        "id": job_id,
+        "partition": "tenant-a",
+        "file_id": "file-1",
+        "error_code": error_code,
+        "send": send,
+        "payload": {"callback_url": "https://client.example/cb", "callback_metadata": {"doc_rev": "7"}, **payload},
+    }
+
+
+@pytest.mark.asyncio
+async def test_claim_ray_failure_callbacks_returns_what_the_claim_read(callback_key):
+    from services.persistence.queue_callback import queue_callback_cipher
+
+    encrypted = queue_callback_cipher().encrypt(b"client-secret").decode()
+    pool = _FakePool(fetch=[_due_row(callback_token_encrypted=encrypted)])
+
+    (callback,) = (await _repo(pool).claim_ray_failure_callbacks(limit=5)).callbacks
+
+    query, params = pool.calls[0]
+    assert "WHERE lane IS NULL AND payload ? 'callback_url'" in query
+    assert "FOR UPDATE SKIP LOCKED" in query
+    assert params == (5, timedelta(hours=1), ["CANCELLED", "COMPLETED", "FAILED"])
+    assert (callback.job_id, callback.callback_url, callback.file_id, callback.status) == (
+        "task-1",
+        "https://client.example/cb",
+        "file-1",
+        "error",
+    )
+    assert callback.callback_token == "client-secret"
+    assert callback.metadata == {"doc_rev": "7"}
+    assert (callback.failure.error_code, callback.failure.retryable) == ("unexpected", False)
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_token_without_its_key_is_sent_without_it(monkeypatch, callback_key):
+    from cryptography.fernet import Fernet
+    from services.persistence.queue_callback import queue_callback_cipher
+
+    encrypted = queue_callback_cipher().encrypt(b"client-secret").decode()
+    pool = _FakePool(fetch=[_due_row("rotated", callback_token_encrypted=encrypted), _due_row("unset")])
+    # Another key here: the one it was encrypted with is gone.
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    (rotated, unset) = (await _repo(pool).claim_ray_failure_callbacks()).callbacks
+    assert (rotated.callback_token, unset.callback_token) == (None, None)
+
+    monkeypatch.delenv("INDEXING_SECRETS_KEY")
+    pool = _FakePool(fetch=[_due_row("no-key", callback_token_encrypted=encrypted)])
+    (no_key,) = (await _repo(pool).claim_ray_failure_callbacks()).callbacks
+    assert no_key.callback_token is None
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_row_with_nothing_to_send_is_skipped():
+    row = _due_row()
+    row["payload"] = {"callback_due": True}
+    pool = _FakePool(fetch=[row, {**_due_row("no-file"), "file_id": None}])
+
+    assert (await _repo(pool).claim_ray_failure_callbacks()).callbacks == []
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_row_not_to_send_is_counted_but_not_returned():
+    """Stale or superseded: the claim drops it, and the loop must still see a full batch."""
+    pool = _FakePool(fetch=[_due_row("stale", send=False), _due_row("due")])
+
+    claim = await _repo(pool).claim_ray_failure_callbacks()
+
+    assert claim.claimed == 2
+    assert [callback.job_id for callback in claim.callbacks] == ["due"]
+
+
+@pytest.mark.asyncio
+async def test_the_claim_sends_only_fresh_due_rows_no_newer_upload_took_over():
+    pool = _FakePool(fetch=[])
+
+    await _repo(pool).claim_ray_failure_callbacks()
+
+    compact = " ".join(pool.calls[0][0].split())
+    assert "payload ? 'callback_due' AND completed_at > clock_timestamp() - $2::interval AS fresh" in compact
+    # A leftover URL on a settled row is taken once stale, to drop it.
+    assert "AND (payload ? 'callback_due' OR completed_at < clock_timestamp() - $2::interval)" in compact
+    assert "taken.fresh AND NOT EXISTS (" in compact
+    assert "WHERE newer.partition = taken.partition AND newer.file_id = taken.file_id" in compact
+    assert "AND newer.created_at > taken.created_at ) AS send" in compact
+
+
+def test_the_claim_filters_on_the_predicate_of_its_index():
+    """Else the claim, run every reconcile and sweep, scans every Ray row."""
+    from services.persistence.schema import jobs
+
+    (index,) = [index for index in jobs.indexes if index.name == "ix_jobs_ray_callback"]
+    predicate = str(index.dialect_options["postgresql"]["where"])
+
+    assert predicate == "lane IS NULL AND payload ? 'callback_url'"
+    assert [column.name for column in index.columns] == ["completed_at", "id"]
+
+
+@pytest.mark.asyncio
+async def test_claim_ray_failure_callbacks_needs_a_positive_limit():
+    with pytest.raises(ValueError):
+        await _repo(_FakePool()).claim_ray_failure_callbacks(limit=0)
 
 
 @pytest.mark.asyncio
@@ -478,3 +656,62 @@ async def test_purge_terminal_jobs_only_removes_settled_rows():
     # Must match ix_jobs_settled_at, or the sweep cannot use it.
     assert "COALESCE(completed_at, created_at) < $2" in query
     assert params[1] == cutoff
+
+
+@pytest.mark.asyncio
+async def test_a_late_success_or_cancel_on_an_orphan_drops_the_error_it_owed():
+    pool = _FakePool(fetchrow=_row(status="FAILED"))
+
+    await _repo(pool).upsert_job(IndexationJob(id="task-1", status=DocumentStatus.COMPLETED))
+
+    query, _ = pool.calls[0]
+    assert "WHEN jobs.status = 'FAILED' AND EXCLUDED.status IN ('COMPLETED', 'CANCELLED')" in query
+    assert "'callback_due']" in query
+
+
+@pytest.mark.asyncio
+async def test_record_ray_callback_with_a_token_and_no_key_raises_before_any_write(monkeypatch):
+    from core.utils.exceptions import ConfigError
+
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    pool = _FakePool(fetchval=1)
+
+    with pytest.raises(ConfigError):
+        await _repo(pool).record_ray_callback(
+            "task-1", callback_url="https://client.example/cb", callback_token="x", metadata={}
+        )
+
+    assert pool.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_claim_only_updates_rows_still_due():
+    pool = _FakePool(fetch=[])
+
+    await _repo(pool).claim_ray_failure_callbacks()
+
+    query, _ = pool.calls[0]
+    assert "FROM taken WHERE jobs.id = taken.id AND jobs.payload ? 'callback_url'" in query
+
+
+@pytest.mark.asyncio
+async def test_one_unreadable_claimed_row_does_not_cost_the_batch(callback_key):
+    bad = _due_row("bad")
+    bad["payload"]["callback_token_encrypted"] = 42  # not a string: .encode() raises
+    pool = _FakePool(fetch=[bad, _due_row("good")])
+
+    callbacks = (await _repo(pool).claim_ray_failure_callbacks()).callbacks
+
+    assert [callback.job_id for callback in callbacks] == ["good"]
+
+
+@pytest.mark.asyncio
+async def test_drop_ray_callback_takes_the_kept_callback_and_any_claim_on_it():
+    pool = _FakePool(fetchval=1)
+
+    assert await _repo(pool).drop_ray_callback("task-1")
+
+    query, params = pool.calls[0]
+    assert "'callback_metadata', 'callback_due']" in query
+    assert "lane IS NULL" in query
+    assert params == ("task-1",)

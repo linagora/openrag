@@ -66,6 +66,10 @@ UNEXPECTED = "unexpected"
 # A transient failure that is not a known outage (``retryable``): a Postgres
 # transaction rolled back for a conflict (the adapter audit, #1574).
 TRANSIENT = "transient"
+# The Ray task was still queued when a restart, or the loss of the worker it
+# waited for, ended it (#1535): as far as OpenRAG knows no worker had started
+# it, so the same request, sent again, can succeed.
+INTERRUPTED = "interrupted"
 # Set by the queue itself, never by an exception (IDX_03B_SPEC section 6):
 # ``poison`` when charged failures reach ``max_attempts``; the cancel codes stay
 # on the row (a cancelled job sends no callback).
@@ -148,7 +152,7 @@ def classify_failure(exc: BaseException) -> Failure:
 
 # Codes a resend of the same request can heal without anyone acting: the
 # client callback's ``retryable`` for a job settled under that code.
-_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, TRANSIENT, "interrupted"})
+_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, TRANSIENT, INTERRUPTED})
 
 
 def failure_for_code(error_code: str) -> Failure:

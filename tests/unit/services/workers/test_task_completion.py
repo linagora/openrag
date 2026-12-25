@@ -128,6 +128,12 @@ def test_tracker_reports_file_slot_release_capability() -> None:
     assert TaskCompletionTracker().supports_file_slot_release() is True
 
 
+def test_tracker_reports_ray_failure_callbacks_capability() -> None:
+    from services.workers.task_completion import TaskCompletionTracker
+
+    assert TaskCompletionTracker().supports_ray_failure_callbacks() is True
+
+
 @pytest.mark.asyncio
 async def test_tracker_records_completion_after_worker_settles() -> None:
     from services.workers.task_completion import TaskCompletionTracker
@@ -567,9 +573,11 @@ class _FakeJobRepo:
         self.interrupted_calls: list[str] = []
         self.failed_calls: list[dict] = []
         self.purged_before: list[Any] = []
+        self.owed: list[bool] = []
 
-    async def upsert_job(self, job):
+    async def upsert_job(self, job, *, owes_failure_callback=False):
         self.saved.append(job)
+        self.owed.append(owes_failure_callback)
         return job
 
     async def mark_stage_progress_interrupted(self, task_id: str) -> bool:
@@ -583,6 +591,11 @@ class _FakeJobRepo:
     async def purge_terminal_jobs(self, *, older_than):
         self.purged_before.append(older_than)
         return 0
+
+    async def claim_ray_failure_callbacks(self, *, limit=32):
+        from core.ports.job_repo import RayCallbackClaim
+
+        return RayCallbackClaim(claimed=0, callbacks=[])
 
 
 def _tracker_with_repo(repo):
@@ -668,6 +681,83 @@ async def test_failed_job_waits_for_settlement_before_interruption_marker_and_st
     assert tsm.has_worker_settled.remote.await_count == 2
     assert repo.interrupted_calls == ["task-1"]
     tsm.set_details.remote.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "error", "owed"),
+    [
+        ("FAILED", "STALE_REFLESS_TASK_ERROR", True),
+        ("FAILED", "ABANDONED_QUEUED_TASK_ERROR", True),
+        ("FAILED", "Traceback: the parser crashed", False),
+        ("COMPLETED", None, False),
+    ],
+)
+async def test_only_a_failure_no_worker_reported_owes_the_kept_callback(state, error, owed) -> None:
+    """The task-state actor decided it, so no worker sent a callback (#1535).
+
+    Any other failure was reported by a worker that sends its own; one from an
+    earlier release doesn't drop the kept callback first, so owing it too would
+    notify the client twice.
+    """
+    import services.workers.task_state as task_state
+
+    error = getattr(task_state, error or "", error)  # a constant named, or the text itself
+    repo = _FakeJobRepo()
+    tsm = _task_state_manager(state=state)
+    tsm.get_error = _remote_mock(error)
+    tsm.get_details.remote.return_value = {"partition": "tenant-a", "metadata": {}}
+
+    with patch("services.workers.task_completion.ray.get_actor", return_value=tsm):
+        tracker = _tracker_with_repo(repo)
+        await tracker._record_finished_at("task-1")
+
+    assert [job.status.value for job in repo.saved] == [state]
+    assert repo.owed == [owed]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "owed"),
+    [("STALE_REFLESS_DELETED_TASK_REASON", False), ("STALE_REFLESS_TASK_ERROR", True)],
+    ids=["failed-by-a-delete", "failed-by-the-task-state-actor"],
+)
+async def test_a_stale_task_a_delete_failed_owes_no_callback(reason, owed) -> None:
+    """Like a cancel, a delete sends nothing: only its reason tells it from the actor's own stale failure."""
+    import services.workers.task_state as task_state
+
+    repo = _FakeJobRepo()
+    tsm = _task_state_manager(state="FAILED")
+    tsm._ray_actor_method_names = frozenset({"get_error_reason"})
+    tsm.get_error = _remote_mock(task_state.STALE_REFLESS_TASK_ERROR)
+    tsm.get_error_reason = _remote_mock(getattr(task_state, reason))
+    tsm.get_details.remote.return_value = {"partition": "tenant-a", "metadata": {}}
+
+    with patch("services.workers.task_completion.ray.get_actor", return_value=tsm):
+        tracker = _tracker_with_repo(repo)
+        await tracker._record_finished_at("task-1")
+
+    assert [job.error_reason for job in repo.saved] == [getattr(task_state, reason)]
+    assert repo.owed == [owed]
+
+
+@pytest.mark.asyncio
+async def test_a_held_settlement_still_owes_the_kept_callback_when_retried() -> None:
+    import services.workers.task_state as task_state
+
+    repo = _FakeJobRepo()
+    repo.upsert_job = AsyncMock(side_effect=[RuntimeError("postgres is unreachable"), None])
+    tsm = _task_state_manager(state="FAILED")
+    tsm.get_error = _remote_mock(task_state.ABANDONED_QUEUED_TASK_ERROR)
+    tsm.get_details.remote.return_value = {"partition": "tenant-a", "metadata": {}}
+
+    with patch("services.workers.task_completion.ray.get_actor", return_value=tsm):
+        tracker = _tracker_with_repo(repo)
+        await tracker._record_finished_at("task-1")
+        tracker._settlement_retry.cancel()
+        await tracker._retry_pending_settlements(delay=0)
+
+    assert [call.kwargs["owes_failure_callback"] for call in repo.upsert_job.await_args_list] == [True, True]
 
 
 @pytest.mark.asyncio
@@ -906,6 +996,190 @@ async def test_a_held_settlement_is_not_reconciled_as_an_orphan() -> None:
     await tracker.reconcile_jobs([])
 
     assert repo.failed_calls[0]["active_ids"] == ["task-1"]
+
+
+class _OrphanCallbackRepo(_FakeJobRepo):
+    """A job history whose orphans' failure callbacks are claimed once each, as in Postgres."""
+
+    def __init__(self, due: list[Any]) -> None:
+        super().__init__()
+        self.due = list(due)
+        self.events: list[str] = []
+        self.claims: list[int] = []
+
+    async def fail_orphaned_jobs(self, *, active_ids, error, before):
+        self.events.append("fail")
+        return await super().fail_orphaned_jobs(active_ids=active_ids, error=error, before=before)
+
+    async def claim_ray_failure_callbacks(self, *, limit=32):
+        self.events.append("claim")
+        self.claims.append(limit)
+        batch, self.due = self.due[:limit], self.due[limit:]
+        from core.ports.job_repo import RayCallbackClaim
+
+        return RayCallbackClaim(claimed=len(batch), callbacks=batch)
+
+
+def _orphan_callback(job_id: str) -> Any:
+    from core.ports.job_repo import QueueCallback
+    from core.utils.failure_kind import UNEXPECTED, failure_for_code
+
+    return QueueCallback(
+        job_id=job_id,
+        callback_url="https://client.example/cb",
+        partition="tenant-a",
+        file_id=f"file-{job_id}",
+        status="error",
+        metadata={"doc_rev": "7"},
+        callback_token="client-secret",
+        failure=failure_for_code(UNEXPECTED),
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_sends_the_failure_callbacks_of_the_tasks_it_orphaned(monkeypatch) -> None:
+    """#1535: the worker that would have sent them is gone with the restart."""
+    import services.workers.indexing_callback as indexing_callback
+
+    sent: list[tuple] = []
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        sent.append((url, file_id, status, kwargs["callback_token"], kwargs["failure"].retryable, kwargs["metadata"]))
+
+    monkeypatch.setattr(indexing_callback, "send_indexing_callback", sender)
+    repo = _OrphanCallbackRepo([_orphan_callback("task-1"), _orphan_callback("task-2")])
+    tracker = _tracker_with_repo(repo)
+
+    await tracker.reconcile_jobs([])
+    await tracker._failure_callbacks
+
+    # Claimed once the pass has failed them.
+    assert repo.events[:2] == ["fail", "claim"]
+    assert sorted(sent) == [
+        ("https://client.example/cb", "file-task-1", "error", "client-secret", False, {"doc_rev": "7"}),
+        ("https://client.example/cb", "file-task-2", "error", "client-secret", False, {"doc_rev": "7"}),
+    ]
+    assert repo.due == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_send_is_logged_without_its_url_or_token_and_not_tried_again(monkeypatch) -> None:
+    import services.workers.indexing_callback as indexing_callback
+    import services.workers.ray_failure_callbacks  # noqa: F401 - its import resets loguru's sinks
+    from loguru import logger
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        raise RuntimeError(f"POST {url} with {kwargs['callback_token']} failed")
+
+    monkeypatch.setattr(indexing_callback, "send_indexing_callback", sender)
+    repo = _OrphanCallbackRepo([_orphan_callback("task-1")])
+    tracker = _tracker_with_repo(repo)
+    records: list[Any] = []
+    sink = logger.add(lambda message: records.append(message.record), level="WARNING")
+    try:
+        await tracker.reconcile_jobs([])
+        await tracker._failure_callbacks
+        await tracker.reconcile_jobs([])
+        await tracker._failure_callbacks
+    finally:
+        logger.remove(sink)
+
+    failures = [record for record in records if "was not sent" in record["message"]]
+    assert len(failures) == 1  # its claim dropped the token: the next pass has nothing to send
+    assert failures[0]["extra"]["job_id"] == "task-1"
+    logged = " ".join(f"{record['message']} {record['extra']}" for record in records)
+    assert "client-secret" not in logged and "client.example" not in logged
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_sent_when_no_failure_owes_a_callback(monkeypatch) -> None:
+    import services.workers.indexing_callback as indexing_callback
+
+    sender = AsyncMock()
+    monkeypatch.setattr(indexing_callback, "send_indexing_callback", sender)
+    repo = _OrphanCallbackRepo([])
+    tracker = _tracker_with_repo(repo)
+
+    await tracker.reconcile_jobs([])
+    await tracker._failure_callbacks
+
+    assert repo.claims == [32]
+    sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_callbacks_are_claimed_in_bounded_batches(monkeypatch) -> None:
+    from services.workers.ray_failure_callbacks import send_ray_failure_callbacks
+
+    repo = _OrphanCallbackRepo([_orphan_callback(f"task-{index}") for index in range(7)])
+    sender = AsyncMock()
+
+    assert await send_ray_failure_callbacks(repo, sender, batch_size=2, max_batches=3) == 6
+
+    assert repo.claims == [2, 2, 2]
+    assert sender.await_count == 6
+    assert len(repo.due) == 1  # left to the next pass
+
+
+@pytest.mark.asyncio
+async def test_a_batch_of_rows_dropped_without_a_send_does_not_stop_the_claims() -> None:
+    """Stale or superseded rows are claimed but not returned: only a short claim means nothing is left."""
+    from core.ports.job_repo import RayCallbackClaim
+    from services.workers.ray_failure_callbacks import send_ray_failure_callbacks
+
+    claims = [
+        RayCallbackClaim(claimed=2, callbacks=[]),
+        RayCallbackClaim(claimed=2, callbacks=[_orphan_callback("task-1")]),
+        RayCallbackClaim(claimed=1, callbacks=[_orphan_callback("task-2")]),
+    ]
+    repo = SimpleNamespace(claim_ray_failure_callbacks=AsyncMock(side_effect=claims))
+    sender = AsyncMock()
+
+    assert await send_ray_failure_callbacks(repo, sender, batch_size=2, max_batches=5) == 5
+
+    assert repo.claim_ray_failure_callbacks.await_count == 3
+    assert sorted(call.args[2] for call in sender.await_args_list) == ["file-task-1", "file-task-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_claim_is_logged_and_left_to_the_next_pass(monkeypatch) -> None:
+    from services.workers.ray_failure_callbacks import send_ray_failure_callbacks
+
+    repo = _OrphanCallbackRepo([])
+    repo.claim_ray_failure_callbacks = AsyncMock(side_effect=ConnectionResetError("postgres went away"))
+    sender = AsyncMock()
+
+    assert await send_ray_failure_callbacks(repo, sender) == 0
+    sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_reconcile_pass_does_not_wait_for_a_slow_callback_target(monkeypatch) -> None:
+    """Recovery awaits the pass before it watches the live tasks again."""
+    import services.workers.indexing_callback as indexing_callback
+
+    release = asyncio.Event()
+    sending = asyncio.Event()
+    started: list[str] = []
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        started.append(file_id)
+        sending.set()
+        await release.wait()
+
+    monkeypatch.setattr(indexing_callback, "send_indexing_callback", sender)
+    repo = _OrphanCallbackRepo([_orphan_callback("task-1")])
+    tracker = _tracker_with_repo(repo)
+
+    await asyncio.wait_for(tracker.reconcile_jobs([]), timeout=1)
+    await asyncio.wait_for(sending.wait(), timeout=1)
+    # A second pass while the first send runs leaves it be: one sender at a time.
+    await asyncio.wait_for(tracker.reconcile_jobs([]), timeout=1)
+
+    assert started == ["file-task-1"]
+    assert repo.claims == [32]
+    release.set()
+    await tracker._failure_callbacks
 
 
 @pytest.mark.asyncio

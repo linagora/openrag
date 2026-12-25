@@ -104,6 +104,13 @@ _MAX_TASK_ERROR_CHARS = 8_000
 STALE_REFLESS_TASK_ERROR = (
     "Indexing task never exposed a worker reference within the registration grace period; marking it failed as stale."
 )
+# The reason a delete records on the stale ref-less tasks it fails, under the
+# same error, which fencing keys on: like a cancel, such a task sends nothing,
+# and its kept callback is not owed (#1535).
+STALE_REFLESS_DELETED_TASK_REASON = (
+    "Indexing task never exposed a worker reference within the registration grace period; "
+    "failed as stale by a delete of its file or partition."
+)
 ABANDONED_QUEUED_TASK_ERROR = (
     "Indexing task was lost while queued: its worker actor stopped or restarted before starting it, "
     "after the pool that sent it died."
@@ -1678,6 +1685,7 @@ __all__ = [
     "LEGACY_ACTIVE_INDEXING_STATES",
     "PENDING_TASK_DETAILS",
     "SUBMITTED_TASK_WITHOUT_REF",
+    "STALE_REFLESS_DELETED_TASK_REASON",
     "STALE_REFLESS_TASK_ERROR",
     "TERMINAL_INDEXING_STATES",
     "TaskInfo",

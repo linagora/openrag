@@ -785,7 +785,9 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
 
 1. Stop sending files, and wait until no indexing task is active
    (`GET /queue/tasks?task_status=active`). A task still on Ray when Ray stops is lost: on
-   `queue` it ends `FAILED` a few minutes later, without a callback.
+   `queue` it ends `FAILED` a few minutes later. Since UNRELEASED, a task this release
+   dispatched then gets an `"error"` callback (`dependency_unavailable`, retryable); one
+   dispatched by an earlier release gets none.
 2. In `.env`, set the four variables. Generate the key once, and give the same one to
    every process:
 
@@ -838,6 +840,77 @@ With `queue`, these budgets, `VLM_SEMAPHORE` and `EMBEDDER_GLOBAL_CONCURRENCY`
 are divided among `CONCURRENCY_LIMITER_PODS` pods, and a value below 1 stops the
 API or worker at startup. See `env_vars.md`. Speech to text is unchanged: each
 STT endpoint keeps its own limit.
+
+## OpenRAG UNRELEASED: a callback for a task a restart interrupts
+
+On Ray, a task that a restart of OpenRAG interrupts (an out-of-memory kill, a
+lost node, a redeploy) now gets its `"error"` callback, as a task that fails
+on its own does. So does one that no worker ever picked up (its submission
+never reached a worker, or the worker it waited for was lost before starting
+it), except one failed by a delete, which sends nothing. Until now such a
+task was only marked failed in the jobs view, and a
+client waiting on its `callback_url` was never told. The callback comes once
+the completion tracker notices the task has no worker left, up to a few
+minutes later. Its `error_code` depends on how far the task got:
+
+- `interrupted`, with `retryable` `true`, for a task still queued: as far as
+  OpenRAG knows, no worker had started it, so the client can send it again.
+- `unexpected`, with `retryable` `false`, for a task a worker had started, as
+  for a worker that died: the file may be what killed it (an out-of-memory
+  kill, most of all), so it is not known to be safe to send again unchanged.
+  Look at the task's error before resending. The task may also have saved its
+  file just before the restart: check whether the file is there before sending
+  it again.
+
+A Ray task the queue sweeper fails after a switch to `INDEXING_BACKEND=queue`
+gets the same callback with `dependency_unavailable`, `retryable` `true`.
+
+Such a callback goes out within an hour of the failure or not at all: one
+still owed after that (the completion tracker was down that long) is dropped
+unsent, as stale. None goes out either when the same file was uploaded again
+since: the newer upload's task tells the client how the file ended.
+
+Rarely, a task gets two callbacks: an `"error"` then its own `"success"`, when
+the task was still running after all (its worker survived, or with
+`FILE_FENCES=ray` after a switch to the queue), and a client that gets both
+should keep the success, or poll the task status to be sure; two `"error"`s;
+or a `"success"` then an `"error"`, when a restart came between a worker's
+callback and the write that settled its task, and that worker could not drop
+the kept callback first (or is from an earlier release). A task cancelled
+just before a restart can also get an `"error"`.
+
+The API now keeps each task's `callback_url` in its `jobs` row until the task
+settles with its worker's report, its worker is about to send its own
+callback, or the callback the row owes is claimed for sending. Its
+`callback_token` is kept too, encrypted, only when `INDEXING_SECRETS_KEY` is
+set on the API; it is sent only when the same key is set wherever the
+completion tracker runs (the Ray node that runs the `TaskCompletionTracker`
+actor, whose environment it reads). Without the key the callback goes without
+its token, and each API process logs a warning the first time an upload passes
+a `callback_token`. A target that requires the token then refuses it, so set
+the key if your clients pass one; see
+[`INDEXING_SECRETS_KEY`](/openrag/documentation/env_vars). Tasks dispatched
+before the upgrade have no callback kept and still send none if a restart
+interrupts them.
+
+On a Ray cluster that outlives the upgrade (`RAY_ADDRESS`, or a Kubernetes
+RayCluster that is not restarted), the API replaces the previous release's
+`TaskCompletionTracker` at startup, as for earlier tracker changes. The indexing
+workers are kept: this release doesn't change what they are called with. Until
+they are retired (`retire_indexer_generation.py`), a task they run can, rarely,
+still get a second callback after a restart, and one that settles without its
+task-state record keeps its callback URL and token in the row, never sent,
+until an hour after it settled, when the tracker drops them.
+
+After a rollback to an earlier release, the URLs and tokens kept in the rows
+stay until the next upgrade drops them, or until the 30-day purge of the job
+history; the callbacks still owed then that are older than an hour are
+dropped, not sent late.
+
+One migration: it adds the partial index `ix_jobs_ray_callback` on
+`jobs (completed_at, id)` for the Ray rows that keep a callback URL, built
+`CONCURRENTLY`, so the tracker finds the owed callbacks without scanning the
+job history. `jobs.payload` exists already; no column changes.
 
 ## OpenRAG 2.3.7: the reranker model revision
 

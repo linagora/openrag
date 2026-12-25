@@ -1947,6 +1947,7 @@ def _bare_worker_actor(
             mark_file_independently_indexed=AsyncMock(return_value=True),
             finalize_file_workspace_ownership=AsyncMock(return_value=True),
         ),
+        job_repo=SimpleNamespace(drop_ray_callback=AsyncMock(return_value=True)),
     )
     actor._save_uploaded_files = save_uploaded_files
     actor._originals_cleaner = originals_cleaner
@@ -3137,6 +3138,74 @@ async def test_cancelled_preflight_sends_no_callback(tmp_path, monkeypatch) -> N
     callback.assert_not_awaited()
 
 
+def _preflight_failing_actor(tmp_path, monkeypatch, *, was_failed=True):
+    """A bare actor whose pre-flight fails, recording the drop and the send in order."""
+    import services.workers.indexer_pool as module
+
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_RecordingWorker())
+    actor._await_worker_ref_registration = AsyncMock(side_effect=RuntimeError("postgres down"))
+    events: list[str] = []
+    actor._catalog_store.job_repo.drop_ray_callback = AsyncMock(side_effect=lambda _id: events.append("dropped"))
+    callback = AsyncMock(side_effect=lambda *_a, **_k: events.append("sent"))
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    monkeypatch.setattr(module, "retry_idempotent_ray_actor_method", AsyncMock(return_value=was_failed))
+    return actor, str(path), events
+
+
+@pytest.mark.asyncio
+async def test_a_preflight_failure_drops_the_kept_callback_before_sending_its_own(tmp_path, monkeypatch) -> None:
+    """Else a restart before the FAILED write lands fails the task again and the client gets a second error."""
+    actor, path, events = _preflight_failing_actor(tmp_path, monkeypatch)
+
+    with pytest.raises(RuntimeError, match="postgres down"):
+        await actor.process_file(
+            task_id="t", path=path, metadata={"file_id": "f"}, partition="p", callback_url="https://cozy.example.com/s"
+        )
+
+    actor._catalog_store.job_repo.drop_ray_callback.assert_awaited_once_with("t")
+    assert events == ["dropped", "sent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback_url", "was_failed"), [(None, True), ("https://cozy.example.com/s", False)], ids=["no-url", "not-failed"]
+)
+async def test_a_preflight_failure_drops_nothing_when_it_sends_nothing(
+    tmp_path, monkeypatch, callback_url, was_failed
+) -> None:
+    """Nothing was kept without a URL; a task already settled had its callback dropped by the settle."""
+    actor, path, _events = _preflight_failing_actor(tmp_path, monkeypatch, was_failed=was_failed)
+
+    with pytest.raises(RuntimeError, match="postgres down"):
+        await actor.process_file(
+            task_id="t", path=path, metadata={"file_id": "f"}, partition="p", callback_url=callback_url
+        )
+
+    actor._catalog_store.job_repo.drop_ray_callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_drop_of_the_kept_callback_still_sends_the_error(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+
+    actor, path, _events = _preflight_failing_actor(tmp_path, monkeypatch)
+    actor._catalog_store.job_repo.drop_ray_callback = AsyncMock(side_effect=RuntimeError("postgres down"))
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+
+    with pytest.raises(RuntimeError, match="postgres down"):
+        await actor.process_file(
+            task_id="t", path=path, metadata={"file_id": "f"}, partition="p", callback_url="https://cozy.example.com/s"
+        )
+
+    callback.assert_awaited_once()
+    actor._logger.bind.return_value.warning.assert_any_call(
+        "Failed to drop the kept indexing callback", error_type="RuntimeError"
+    )
+
+
 # ---------------------------------------------------------------------------
 # _build_vector_field_resolver
 # ---------------------------------------------------------------------------
@@ -3459,6 +3528,8 @@ async def test_a_lost_lease_of_a_replace_echoes_the_callers_own_metadata(monkeyp
         )
 
     assert callback.await_args.args == ("https://cozy.example.com/ai/index/status", "p", "f", "error", sent)
+    # The lease-loss report sends its own error: the one the dispatch kept goes.
+    actor._catalog_store.job_repo.drop_ray_callback.assert_awaited_once_with("t")
 
 
 @pytest.mark.asyncio

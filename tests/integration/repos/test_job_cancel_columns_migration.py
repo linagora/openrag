@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")
 
 BEFORE = "e4e31f11a82d"
 # The head: the jobs table compared with ``schema.py`` must have every column the later migrations add.
-AFTER = "335031c96fd2"
+AFTER = "7c3e9a1b5d20"
 
 _COLUMNS_SQL = """
 SELECT column_name, data_type, is_nullable, column_default
@@ -129,3 +129,27 @@ async def test_user_queue_limit_upgrade_and_rollback(migrated_db):
         assert await conn.fetchval("SELECT unfinished_jobs_limit IS NULL FROM users WHERE id=$1", uid)
         await asyncio.to_thread(command.downgrade, cfg, "a48c6a902df3")
         assert "unfinished_jobs_limit" not in {r["column_name"] for r in await conn.fetch(_COLUMNS_SQL, "users")}
+
+
+async def _has_index(conn, name: str) -> bool:
+    return await conn.fetchval("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1)", name)
+
+
+async def test_the_ray_callback_index_goes_up_down_and_up_again(migrated_db):
+    """Guarded both ways, like every migration: create_all may have built it first (#1535)."""
+    conn, cfg = migrated_db
+    await asyncio.to_thread(command.upgrade, cfg, "335031c96fd2")
+    assert not await _has_index(conn, "ix_jobs_ray_callback")
+
+    for _ in range(2):
+        await asyncio.to_thread(command.upgrade, cfg, "7c3e9a1b5d20")
+        assert await _has_index(conn, "ix_jobs_ray_callback")
+        await asyncio.to_thread(command.downgrade, cfg, "335031c96fd2")
+        assert not await _has_index(conn, "ix_jobs_ray_callback")
+
+    # Already there, as create_all leaves it: the upgrade keeps it.
+    await conn.execute(
+        "CREATE INDEX ix_jobs_ray_callback ON jobs (completed_at, id) WHERE lane IS NULL AND payload ? 'callback_url'"
+    )
+    await asyncio.to_thread(command.upgrade, cfg, "7c3e9a1b5d20")
+    assert await _has_index(conn, "ix_jobs_ray_callback")
