@@ -74,6 +74,24 @@ CANCELLED = "cancelled"
 SUPERSEDED = "superseded"
 DELETED = "deleted"
 
+#: The ``error_code`` values a client callback can carry: the table of
+#: ``API.mdx`` lists exactly these, and a unit test keeps the two in step. The
+#: cancel codes are not among them, as a cancelled job sends no callback.
+CALLBACK_ERROR_CODES = frozenset(
+    {
+        DEPENDENCY_UNAVAILABLE,
+        PARSE_TIMEOUT,
+        PARSE_MEMORY_LIMIT,
+        NO_INDEXABLE_CONTENT,
+        VALIDATION,
+        QUOTA_EXCEEDED,
+        NOT_FOUND,
+        UNEXPECTED,
+        TRANSIENT,
+        POISON,
+    }
+)
+
 _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
     ServiceUnavailableError,  # CircuitBreakerOpenError included
     InferenceConnectionError,
