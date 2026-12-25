@@ -4688,11 +4688,25 @@ async def test_copy_excludes_stale_task_chunks_before_reembedding() -> None:
         {**row, "_id": 1, "text": "legacy"},
         {**row, "_id": 2, "text": "stale", "_openrag_indexing_task_id": "old"},
         {**row, "_id": 3, "text": "live", "_openrag_indexing_task_id": "new", "indexed_at": "2000-01-01T00:00:00Z"},
+        {**row, "_id": 4, "text": "current unmarked", "indexed_at": "2000-01-01T00:00:00Z"},
     ]
     embedder = _CopyEmbedder()
     store = await _copy(rows, embedder)
-    assert embedder.calls == [["legacy", "live"]]
-    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy", "live"]
+    assert embedder.calls == [["live", "current unmarked"]]
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["live", "current unmarked"]
+
+
+@pytest.mark.asyncio
+async def test_copy_keeps_unmarked_chunks_when_none_carries_the_source_stamp() -> None:
+    # A backfilled catalog time matches none of an older file's chunks.
+    row = {"file_id": "file-1", "partition": "a", "vector_e5": [0.1, 0.2]}
+    rows = [
+        {**row, "_id": 1, "text": "first", "indexed_at": "1999-01-01T00:00:00Z"},
+        {**row, "_id": 2, "text": "second", "indexed_at": "1999-01-01T00:00:01Z"},
+        {**row, "_id": 3, "text": "stale", "_openrag_indexing_task_id": "old", "indexed_at": "1999-01-01T00:00:02Z"},
+    ]
+    store = await _copy(rows, _CopyEmbedder())
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["first", "second"]
 
 
 @pytest.mark.asyncio
