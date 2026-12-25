@@ -108,13 +108,16 @@ they already exist. Delete each partition that restore created
 (`DELETE /partition/{partition}`), then run the restore again.
 
 The indexing times are set last, in one transaction, once all the chunks are in. The restore logs the
-time of each file just before. If only that step fails, the log has every time that was not written.
+time of each file just before, at the `INFO` level, so run it with `LOG_LEVEL=INFO` (the default) or
+`DEBUG`. If that step fails, none of these times is written, and the log has the time each file should
+have.
 
 :::caution
 A backup does not contain the uploaded original files. With `FILE_FENCES=postgres`, deleting a
 partition also deletes, in the background, the originals its files name, and restoring again does not
 bring them back. If the upload store holds those originals, copy them somewhere else before deleting
-the partition, and put them back once the restore is done.
+the partition, and put them back once the restore is done. The cleanup may still be running then, so
+keep your copy until you have checked that the originals stay in the store.
 :::
 
 # Backup dump format
