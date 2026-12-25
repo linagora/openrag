@@ -13,6 +13,55 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: a previous `AUTH_TOKEN` no longer comes back
+
+The admin token (account 1) no longer goes back to an earlier value. Once a process has
+started with a new `AUTH_TOKEN` and written it, a process that starts later with an
+earlier value leaves the new token in place and logs a warning, where it used to write its
+own value back. This is what happened during a rolling update, or in an old Ray pod, after a
+rotation: clients using the new token were refused.
+
+To rotate, pick a value never used before: setting `AUTH_TOKEN` back to a previous one, to
+undo a rotation for instance, is now ignored (see [Undo a rotation](#undo-a-rotation)).
+
+The protection starts once every process runs this release: an older one still writes its own
+value back. Finish the upgrade before you rotate. Values replaced before the upgrade are not
+recorded, so one of them can still come back. After a rotation, check that the new token is
+accepted and the old one refused; if not, set `AUTH_TOKEN` to another value never used
+before.
+
+`AUTH_TOKEN` still overrides a token regenerated through
+`POST /users/1/regenerate_token` at the next start, as before.
+
+Downgrading the database drops the record of replaced values: after a rollback, and after
+upgrading again, a process that starts with an old value writes it back.
+
+### Undo a rotation
+
+To put a previous `AUTH_TOKEN` back on purpose, for instance because clients still hold it,
+remove it from the replaced values first. Compute its hash locally, so that the token stays
+out of the `psql` history and the PostgreSQL logs:
+
+```bash
+printf %s "$OLD_AUTH_TOKEN" | sha256sum | cut -d' ' -f1
+```
+
+Then, in OpenRAG's database:
+
+```sql
+DELETE FROM retired_admin_tokens WHERE token_hash = '<hash>';
+```
+
+Set `AUTH_TOKEN` to that value and restart OpenRAG. The token it replaces is now the one
+that is ignored.
+
+If you change your mind before that restart, put the hash back, or a process that still holds
+the previous value could write it:
+
+```sql
+INSERT INTO retired_admin_tokens (token_hash) VALUES ('<hash>');
+```
+
 ## OpenRAG 2.3.8: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the
@@ -1081,9 +1130,8 @@ With `env.existingSecret` or an external secrets provider, changing the Secret d
 not restart the API pod (the chart's `checksum/secret` only covers chart values):
 also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
 Then check that account 1's old token is refused. If it still works, a process that
-started with the old value put it back, as an old pod can during a rolling update: once
-no old pod is left, restart the API once more (see
-[Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret)).
+started with the old value put it back, as an old pod can during a rolling update: see
+[Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret).
 
 Every chat user signs in again. In token mode, the chat login takes the account's API
 token as its password. An account in `auth.seed_users` signs in with the new token
