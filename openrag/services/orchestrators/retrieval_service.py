@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from core.embeddings.query_embeddings import sharing_query_embeddings
 from core.models.retrieval_trace import TraceRemovalReason
 from core.retrieval.pipeline import _rerank_chunks, _safe_trace, _with_removal_reasons
 from core.retrieval.plan import ResolvedRetrievalPlan
@@ -671,6 +672,7 @@ class RetrievalService:
             except Exception:
                 pass
 
+    @sharing_query_embeddings
     async def retrieve_multi(
         self,
         *,
