@@ -5,7 +5,9 @@ can search twice (the filterless fallback). Legs on the same vector space embed
 the same text, so inside a method decorated with
 :func:`sharing_query_embeddings` the first leg to ask for a text starts the
 embed and the others wait on it: a slow or dead embedder costs the request one
-query budget, not one per leg.
+query budget, not one per leg. A failed embed fails every leg that asks for its
+text in the retrieval, a later one too (a filterless retry, a group queued
+behind the concurrency limit), without asking the embedder again.
 """
 
 from __future__ import annotations
@@ -45,8 +47,8 @@ def sharing_query_embeddings[**P, R](method: Callable[P, Awaitable[R]]) -> Calla
                 if not call.done():
                     call.cancel()
                 elif not call.cancelled():
-                    # Every leg waiting on a failed embed has raised its error;
-                    # retrieving it here keeps asyncio from logging it again.
+                    # Mark a failed embed's error as retrieved, whatever its
+                    # waiting legs did, so asyncio never logs it as unretrieved.
                     call.exception()
 
     return wrapper

@@ -127,6 +127,27 @@ async def test_a_failed_embed_fails_every_leg_waiting_on_it_once():
 
 
 @pytest.mark.asyncio
+async def test_a_leg_after_a_failed_embed_gets_its_error_without_embedding_again():
+    # A retrieval spends one query budget: a later leg (the filterless retry, a
+    # second wave of partition groups) must not wait on the embedder again.
+    embedder = GatedEmbedder(error=TimeoutError("embedder down"))
+
+    async def legs():
+        results = []
+        for _ in range(2):
+            try:
+                await embed_queries(embedder, "field", ["q"])
+            except TimeoutError as error:
+                results.append(error)
+        return results
+
+    first, second = await _shared(legs)
+
+    assert second is first
+    assert embedder.calls == [["q"]]
+
+
+@pytest.mark.asyncio
 async def test_cancelling_one_leg_leaves_the_embed_to_the_others():
     embedder = GatedEmbedder()
     embedder.release.clear()
