@@ -38,6 +38,7 @@ def _list_partition_files(conn, partition_name: str, limit: int | None = None) -
         if r.parent_id is not None:
             entry["parent_id"] = r.parent_id
         entry.update(r.file_metadata or {})
+        entry["_openrag_indexed_at"] = r.indexed_at.isoformat()
         file_list.append(entry)
     return {"files": file_list}
 

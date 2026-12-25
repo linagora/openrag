@@ -4,19 +4,21 @@
 import json
 import sys
 import time
+from datetime import UTC, datetime
 from typing import IO, Any
 
 from _bootstrap import ensure_openrag_source_path
 
 ensure_openrag_source_path()
 
+from core.models.chunk import chunk_generation, parse_indexed_at
 from core.utils.logging import get_logger
 from pymilvus import MilvusClient
 from services.persistence.schema import files as files_table
 from services.persistence.schema import partition_memberships
 from services.persistence.schema import partitions as partitions_table
 from services.persistence.schema import users as users_table
-from sqlalchemy import create_engine, select
+from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 
@@ -25,7 +27,9 @@ def _list_partitions(conn) -> list[dict]:
     return [{"partition": r.partition, "created_at": r.created_at.isoformat()} for r in rows]
 
 
-def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: dict, user_id: int) -> bool:
+def _add_file_to_partition(
+    conn, file_id: str, partition: str, file_metadata: dict, user_id: int, indexed_at: datetime
+) -> bool:
     existing = conn.execute(
         select(files_table.c.id).where(
             files_table.c.file_id == file_id,
@@ -54,6 +58,7 @@ def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: di
             created_by=user_id,
             relationship_id=file_metadata.get("relationship_id"),
             parent_id=file_metadata.get("parent_id"),
+            indexed_at=indexed_at,
         )
     )
     conn.execute(
@@ -73,6 +78,7 @@ def read_rdb_section(
     user_id: int,
     verbose: bool = False,
     dry_run: bool = False,
+    dates: dict[tuple[str, str], tuple[datetime, datetime | None]] | None = None,
 ) -> None:
     """
     Reads and restores a relational database (RDB) section from the backup file.
@@ -87,6 +93,7 @@ def read_rdb_section(
         user_id:              User id to pass to PartitionFileManager
         verbose:              If True, logs additional info.
         dry_run:              If True, no changes are made to the database.
+        dates:                Collects, for each added file, the restore time stored for now and the time in the backup.
     """
     try:
         line = next(fh)
@@ -116,9 +123,12 @@ def read_rdb_section(
             logger.exception(f"Failed while parsing the following json:\n{line}\n" + str(e))
             raise
 
+        indexed_at = parse_indexed_at(doc.pop("_openrag_indexed_at", None))
+        stored_at = datetime.now(UTC)
+
         if not dry_run:
             try:
-                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id)
+                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id, stored_at)
             except Exception as e:
                 logger.exception(
                     f"{type(e)} in _add_file_to_partition({doc['file_id']}, {part['name']}, ...)\n" + str(e)
@@ -131,6 +141,8 @@ def read_rdb_section(
             if part["name"] not in added_documents:
                 added_documents[part["name"]] = set()
             added_documents[part["name"]].add(doc["file_id"])
+            if dates is not None:
+                dates[part["name"], doc["file_id"]] = (stored_at, indexed_at)
         else:
             logger.error(f"Can't add file {doc['file_id']} to partition {part['name']}")
 
@@ -177,6 +189,8 @@ def read_vdb_section(
     client: MilvusClient,
     batch_size: int,
     logger: Any,
+    engine: Engine,
+    dates: dict[tuple[str, str], tuple[datetime, datetime | None]],
     verbose: bool = False,
     dry_run: bool = False,
 ) -> None:
@@ -190,6 +204,9 @@ def read_vdb_section(
         client:           Milvus client instance.
         batch_size:       Number of documents per batch insert.
         logger:           Logger for status and error reporting.
+        engine:           Catalog engine, connected only once the chunks are in, to date the files in ``dates``.
+        dates:            Stored and saved time per file. One without a saved time takes that of its newest chunk,
+                          task-marked ones first.
         verbose:          If True, logs additional info.
         dry_run:          If True, no changes are made to the database.
     """
@@ -199,6 +216,8 @@ def read_vdb_section(
         logger.info("Read vdb section")
 
     batch = []
+    newest: dict[tuple[str, str], tuple[bool, datetime]] = {}
+    times: dict[tuple[str, str], set[datetime]] = {}
     for line in fh:
         # End of section
         if 0 == len(line):
@@ -214,8 +233,51 @@ def read_vdb_section(
             chunk.pop("_id", None)
             batch.append(chunk)
 
+            key = (chunk["partition"], chunk["file_id"])
+            if key in dates and dates[key][1] is None:
+                generation = chunk_generation(chunk)
+                stamp = generation or parse_indexed_at(chunk.get("indexed_at"))
+                if stamp:
+                    times.setdefault(key, set()).add(stamp)
+                    candidate = (generation is not None, stamp)
+                    newest[key] = max(newest.get(key, candidate), candidate)
+
     if len(batch) > 0:
         insert_into_vdb(client, collection_name, batch, logger, verbose, dry_run)
+
+    for (partition, file_id), (_, stamp) in newest.items():
+        found = times[partition, file_id]
+        if len(found) > 1:
+            logger.warning(
+                f'File "{file_id}" in partition "{partition}" has chunks indexed at several times '
+                f"({', '.join(t.isoformat() for t in sorted(found))}) and the backup does not say which one "
+                f"was current: using {stamp.isoformat()}. Index the file again if that is not the version you expect."
+            )
+
+    if dry_run:
+        undated = [key for key, (_, saved) in dates.items() if saved is None]
+        logger.info(
+            f"Dry run, files with no indexing time in the backup: {len(newest)} dated from their chunks, "
+            f"{len(undated) - len(newest)} keeping the restore time."
+        )
+        return
+
+    chosen = {key: saved for key, (_, saved) in dates.items() if saved}
+    chosen.update({key: stamp for key, (_, stamp) in newest.items()})
+    for (partition, file_id), stamp in chosen.items():
+        logger.info(f'Setting the indexing time of file "{file_id}" in partition "{partition}" to {stamp.isoformat()}')
+    if chosen:
+        with engine.begin() as conn:
+            for (partition, file_id), stamp in chosen.items():
+                conn.execute(
+                    files_table.update()
+                    .where(
+                        files_table.c.partition_name == partition,
+                        files_table.c.file_id == file_id,
+                        files_table.c.indexed_at == dates[partition, file_id][0],
+                    )
+                    .values(indexed_at=stamp)
+                )
 
 
 def open_backup_file(file_name: str, logger: Any) -> IO[str]:
@@ -332,6 +394,7 @@ def main():
     try:
         with open_backup_file(args.input, logger) as fh, create_engine(database_url).connect() as conn:
             added_documents = {}
+            dates: dict[tuple[str, str], tuple[datetime, datetime | None]] = {}
 
             for line in fh:
                 line = line.strip()
@@ -347,6 +410,7 @@ def main():
                         args.user_id,
                         args.verbose,
                         args.dry_run,
+                        dates,
                     )
 
                 if line in ["vdb"]:
@@ -357,6 +421,8 @@ def main():
                         client,
                         args.batch_size,
                         logger,
+                        create_engine(database_url),
+                        dates,
                         args.verbose,
                         args.dry_run,
                     )
