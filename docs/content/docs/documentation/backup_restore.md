@@ -107,6 +107,9 @@ service went down, the partitions it created are incomplete, and running it agai
 they already exist. Delete each partition that restore created
 (`DELETE /partition/{partition}`), then run the restore again.
 
+The indexing times are set last, in one transaction, once all the chunks are in. The restore logs the
+time of each file just before. If only that step fails, the log has every time that was not written.
+
 :::caution
 A backup does not contain the uploaded original files. With `FILE_FENCES=postgres`, deleting a
 partition also deletes, in the background, the originals its files name, and restoring again does not
@@ -128,7 +131,8 @@ There are two types of sections:
 All `rdb` sections must appear before the `vdb` section.
 
 Each document line carries `_openrag_indexed_at`, the time the file was indexed, which the restore
-gives back to the file. Keys are written in alphabetical order, so it comes first.
+gives back to the file. Keys are sorted: it comes before every key that starts with a lowercase letter,
+and after those that start with an uppercase letter or a digit.
 
 ### Backups made without the indexing time
 

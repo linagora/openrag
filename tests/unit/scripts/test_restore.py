@@ -45,6 +45,7 @@ class FakeCatalog:
         self.files = {}
         self.pending = []
         self.transactions = 0
+        self.begin_error = None
 
     @contextmanager
     def connect(self):
@@ -53,6 +54,8 @@ class FakeCatalog:
     @contextmanager
     def begin(self):
         self.transactions += 1
+        if self.begin_error:
+            raise self.begin_error
         yield self
         self.commit()
 
@@ -84,7 +87,7 @@ def _chunk(stamp, file_id="report", marked=True):
 
 
 def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=None, on_insert=None):
-    catalog, client, added, undated = FakeCatalog(), MagicMock(), {}, {}
+    catalog, client, added, dates = FakeCatalog(), MagicMock(), {}, {}
 
     def insert(collection_name, data):
         if on_insert:
@@ -102,7 +105,7 @@ def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=Non
         MagicMock(),
         1,
         dry_run=dry_run,
-        undated=undated,
+        dates=dates,
     )
     restore.read_vdb_section(
         io.StringIO("".join(json.dumps(chunk) + "\n" for chunk in chunks)),
@@ -112,7 +115,7 @@ def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=Non
         batch_size,
         logger or MagicMock(),
         catalog,
-        undated,
+        dates,
         dry_run=dry_run,
     )
     inserted = [chunk for call in client.insert.call_args_list for chunk in call.kwargs["data"]]
@@ -190,13 +193,14 @@ def test_an_older_backup_of_unmarked_chunks_takes_the_newest_time(restore):
     assert catalog.files["docs", "undated"]["indexed_at"] >= started
 
 
-def test_a_file_replaced_during_the_restore_keeps_its_new_time(restore):
+@pytest.mark.parametrize("backup_time", [{"_openrag_indexed_at": INDEXED.isoformat()}, {}])
+def test_a_file_replaced_during_the_restore_keeps_its_new_time(restore, backup_time):
     replaced = INDEXED + timedelta(days=30)
 
     def replace(catalog):
         catalog.files["docs", "report"]["indexed_at"] = replaced
 
-    catalog, _ = _restore(restore, [{"file_id": "report"}], [_chunk(INDEXED)], on_insert=replace)
+    catalog, _ = _restore(restore, [{"file_id": "report", **backup_time}], [_chunk(INDEXED)], on_insert=replace)
 
     assert catalog.files["docs", "report"]["indexed_at"] == replaced
 
@@ -232,20 +236,67 @@ def test_an_older_backup_with_several_times_warns_per_file(restore, dry_run):
         assert f"using {INDEXED.isoformat()}." in message
 
 
-def test_the_fallback_times_are_written_in_a_new_transaction_once_the_chunks_are_in(restore):
+@pytest.mark.parametrize("backup_time", [{"_openrag_indexed_at": INDEXED.isoformat()}, {}])
+def test_the_times_are_written_in_a_new_transaction_once_the_chunks_are_in(restore, backup_time):
+    started = datetime.now(UTC)
     seen = []
 
     catalog, _ = _restore(
         restore,
-        [{"file_id": "report"}],
+        [{"file_id": "report", **backup_time}],
         [_chunk(INDEXED)],
-        on_insert=lambda catalog: seen.append(catalog.transactions),
+        on_insert=lambda catalog: seen.append((catalog.transactions, catalog.files["docs", "report"]["indexed_at"])),
     )
 
-    assert seen == [0]
+    ((transactions, stored_at),) = seen
+    assert transactions == 0
+    assert stored_at >= started
     assert catalog.transactions == 1
     assert catalog.pending == []
     assert catalog.files["docs", "report"]["indexed_at"] == INDEXED
+
+
+async def test_a_file_is_not_searchable_when_the_chunks_stop_part_way(restore):
+    catalogs = []
+
+    def fail_on_second_batch(catalog):
+        catalogs.append(catalog)
+        if len(catalogs) == 2:
+            raise RuntimeError("milvus stopped")
+
+    chunks = [_chunk(INDEXED), _chunk(INDEXED)]
+    with pytest.raises(RuntimeError, match="milvus stopped"):
+        _restore(
+            restore,
+            [{"file_id": "report", "_openrag_indexed_at": INDEXED.isoformat()}],
+            chunks,
+            batch_size=1,
+            on_insert=fail_on_second_batch,
+        )
+
+    assert await _search(catalogs[0], chunks[:1]) == []
+
+
+def test_the_chosen_times_are_logged_before_they_are_written(restore):
+    logger = MagicMock()
+
+    def fail_later(catalog):
+        catalog.begin_error = RuntimeError("catalog stopped")
+
+    with pytest.raises(RuntimeError, match="catalog stopped"):
+        _restore(
+            restore,
+            [{"file_id": "saved", "_openrag_indexed_at": INDEXED.isoformat()}, {"file_id": "inferred"}],
+            [_chunk(INDEXED, file_id="saved"), _chunk(INDEXED + timedelta(days=1), file_id="inferred")],
+            logger=logger,
+            on_insert=fail_later,
+        )
+
+    assert [call.args[0] for call in logger.info.call_args_list] == [
+        f'Setting the indexing time of file "saved" in partition "docs" to {INDEXED.isoformat()}',
+        f'Setting the indexing time of file "inferred" in partition "docs" to '
+        f"{(INDEXED + timedelta(days=1)).isoformat()}",
+    ]
 
 
 def test_a_dry_run_says_how_many_files_are_dated_from_their_chunks(restore):

@@ -78,7 +78,7 @@ def read_rdb_section(
     user_id: int,
     verbose: bool = False,
     dry_run: bool = False,
-    undated: dict[tuple[str, str], datetime] | None = None,
+    dates: dict[tuple[str, str], tuple[datetime, datetime | None]] | None = None,
 ) -> None:
     """
     Reads and restores a relational database (RDB) section from the backup file.
@@ -93,7 +93,7 @@ def read_rdb_section(
         user_id:              User id to pass to PartitionFileManager
         verbose:              If True, logs additional info.
         dry_run:              If True, no changes are made to the database.
-        undated:              Collects the added files whose backup has no indexing time, with the time stored for now.
+        dates:                Collects, for each added file, the restore time stored for now and the time in the backup.
     """
     try:
         line = next(fh)
@@ -124,7 +124,7 @@ def read_rdb_section(
             raise
 
         indexed_at = parse_indexed_at(doc.pop("_openrag_indexed_at", None))
-        stored_at = indexed_at or datetime.now(UTC)
+        stored_at = datetime.now(UTC)
 
         if not dry_run:
             try:
@@ -141,8 +141,8 @@ def read_rdb_section(
             if part["name"] not in added_documents:
                 added_documents[part["name"]] = set()
             added_documents[part["name"]].add(doc["file_id"])
-            if indexed_at is None and undated is not None:
-                undated[part["name"], doc["file_id"]] = stored_at
+            if dates is not None:
+                dates[part["name"], doc["file_id"]] = (stored_at, indexed_at)
         else:
             logger.error(f"Can't add file {doc['file_id']} to partition {part['name']}")
 
@@ -190,7 +190,7 @@ def read_vdb_section(
     batch_size: int,
     logger: Any,
     engine: Engine,
-    undated: dict[tuple[str, str], datetime],
+    dates: dict[tuple[str, str], tuple[datetime, datetime | None]],
     verbose: bool = False,
     dry_run: bool = False,
 ) -> None:
@@ -204,8 +204,9 @@ def read_vdb_section(
         client:           Milvus client instance.
         batch_size:       Number of documents per batch insert.
         logger:           Logger for status and error reporting.
-        engine:           Catalog engine, connected only once the chunks are in, to date the files in ``undated``.
-        undated:          Files that take their indexing time from their newest chunk, task-marked ones first.
+        engine:           Catalog engine, connected only once the chunks are in, to date the files in ``dates``.
+        dates:            Stored and saved time per file. One without a saved time takes that of its newest chunk,
+                          task-marked ones first.
         verbose:          If True, logs additional info.
         dry_run:          If True, no changes are made to the database.
     """
@@ -233,7 +234,7 @@ def read_vdb_section(
             batch.append(chunk)
 
             key = (chunk["partition"], chunk["file_id"])
-            if key in undated:
+            if key in dates and dates[key][1] is None:
                 generation = chunk_generation(chunk)
                 stamp = generation or parse_indexed_at(chunk.get("indexed_at"))
                 if stamp:
@@ -254,19 +255,26 @@ def read_vdb_section(
             )
 
     if dry_run:
+        undated = [key for key, (_, saved) in dates.items() if saved is None]
         logger.info(
             f"Dry run, files with no indexing time in the backup: {len(newest)} dated from their chunks, "
             f"{len(undated) - len(newest)} keeping the restore time."
         )
-    elif newest:
+        return
+
+    chosen = {key: saved for key, (_, saved) in dates.items() if saved}
+    chosen.update({key: stamp for key, (_, stamp) in newest.items()})
+    for (partition, file_id), stamp in chosen.items():
+        logger.info(f'Setting the indexing time of file "{file_id}" in partition "{partition}" to {stamp.isoformat()}')
+    if chosen:
         with engine.begin() as conn:
-            for (partition, file_id), (_, stamp) in newest.items():
+            for (partition, file_id), stamp in chosen.items():
                 conn.execute(
                     files_table.update()
                     .where(
                         files_table.c.partition_name == partition,
                         files_table.c.file_id == file_id,
-                        files_table.c.indexed_at == undated[partition, file_id],
+                        files_table.c.indexed_at == dates[partition, file_id][0],
                     )
                     .values(indexed_at=stamp)
                 )
@@ -386,7 +394,7 @@ def main():
     try:
         with open_backup_file(args.input, logger) as fh, create_engine(database_url).connect() as conn:
             added_documents = {}
-            undated: dict[tuple[str, str], datetime] = {}
+            dates: dict[tuple[str, str], tuple[datetime, datetime | None]] = {}
 
             for line in fh:
                 line = line.strip()
@@ -402,7 +410,7 @@ def main():
                         args.user_id,
                         args.verbose,
                         args.dry_run,
-                        undated,
+                        dates,
                     )
 
                 if line in ["vdb"]:
@@ -414,7 +422,7 @@ def main():
                         args.batch_size,
                         logger,
                         create_engine(database_url),
-                        undated,
+                        dates,
                         args.verbose,
                         args.dry_run,
                     )
