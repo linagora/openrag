@@ -109,6 +109,29 @@ class QueueLaneStats:
 
 
 @dataclass(frozen=True)
+class QueueLaneHealth:
+    """What is going wrong in one lane right now, for the metrics.
+
+    ``expired_leases``: running jobs whose lease ended and that no sweeper
+    round has taken back yet. ``heartbeat_lag_seconds``: the longest time since
+    a running job's last heartbeat. ``waiting_on_dependency``: queued jobs whose
+    last run found a service they need down, the age being the longest time
+    between a job's first such failure and its last. ``committed_unfinished``: jobs whose file is in the catalog
+    but that haven't ended, the oldest counted from ``files.indexed_at``, set
+    when the job began writing the file: such a job is retried with no limit,
+    never failed, so nothing else would tell. Every age is ``0`` when nothing
+    is counted.
+    """
+
+    expired_leases: int = 0
+    heartbeat_lag_seconds: float = 0.0
+    waiting_on_dependency: int = 0
+    oldest_dependency_wait_seconds: float = 0.0
+    committed_unfinished: int = 0
+    oldest_committed_unfinished_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
 class QueueSweepResult:
     """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
 
@@ -352,7 +375,8 @@ class JobRepository(ABC):
         With ``INDEXING_BACKEND=queue`` no Ray tracker runs, so a Ray row
         (``lane IS NULL``) still unfinished and untouched since ``before`` has
         no one left to settle it (IDX_03, "Switching a deployment between
-        backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        backends"). Each ends ``FAILED`` and gives back its fence, quota slot and
+        content claim (``task:<id>``).
         One whose worker still renews its file's fence is running, however old
         its row, and is left alone until that lease lapses.
         A task that died between its catalog commit and its report ends ``FAILED``
@@ -500,6 +524,13 @@ class JobRepository(ABC):
     @abstractmethod
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
         """The queue's depth and oldest wait for each lane that has a ``QUEUED`` job.
+
+        A lane with none is absent: the caller fills in the zeros.
+        """
+
+    @abstractmethod
+    async def queue_lane_health(self) -> dict[str, QueueLaneHealth]:
+        """The leases, outage waits and unfinished commits of each lane that has any.
 
         A lane with none is absent: the caller fills in the zeros.
         """

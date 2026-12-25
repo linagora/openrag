@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
 from cryptography.fernet import Fernet
+from services.persistence.job_repo import PgJobRepository
 
 from .test_file_quota_reservations import _create_user, _reservations
 from .test_job_cancellation import _upload_cleanups
@@ -146,9 +147,32 @@ async def test_a_renewal_in_flight_keeps_the_ray_task_and_its_fence(postgres_sto
         )
         # Skipped at once with the lock; without it, the sweep waits here to delete the fence.
         await asyncio.wait({sweep}, timeout=1)
+        assert sweep.done()
         await renewal.commit()
 
     assert await asyncio.wait_for(sweep, timeout=10) == 0
+    assert (await _row(postgres_store, "ray-1"))["status"] == "SERIALIZING"
+    assert await _fence_holder(postgres_store, "file-ray-1") == "ray-1"
+
+
+async def test_a_renewal_committed_just_before_the_fences_lock_keeps_the_ray_task(postgres_store, monkeypatch):
+    """The expiry must be read after the lock: read before, it is the old one, and the lock then comes free."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _ray_job(postgres_store, "ray-1")
+    await _ray_fence(postgres_store, "ray-1")
+    await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+    take_lock = PgJobRepository._try_lock_queue_file
+
+    async def renewed_then_locked(connection, partition, file_id):
+        await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() + interval '120 seconds'")
+        return await take_lock(connection, partition, file_id)
+
+    # On the class: undone on the shared repository, the patch would leave an attribute that hides later ones.
+    monkeypatch.setattr(PgJobRepository, "_try_lock_queue_file", staticmethod(renewed_then_locked))
+
+    failed = await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago())
+
+    assert failed == 0
     assert (await _row(postgres_store, "ray-1"))["status"] == "SERIALIZING"
     assert await _fence_holder(postgres_store, "file-ray-1") == "ray-1"
 

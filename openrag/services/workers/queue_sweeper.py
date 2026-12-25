@@ -144,6 +144,8 @@ class QueueSweeper:
                 "Ray tasks left by a switch to the queue not failed; will retry", error_type=type(exc).__name__
             )
             return
+        for _ in range(abandoned):
+            record_document_terminal(DocumentStatus.FAILED.value)
         if abandoned:
             logger.warning("Failed Ray tasks left unfinished by a switch to the queue", failed=abandoned)
 

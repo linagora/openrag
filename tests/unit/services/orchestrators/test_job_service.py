@@ -1990,6 +1990,23 @@ async def test_queue_lane_stats_fill_every_lane_and_zero_the_empty_ones():
 
 
 @pytest.mark.asyncio
+async def test_queue_lane_health_fills_every_lane():
+    from core.models.catalog import QUEUE_LANES
+    from core.ports.job_repo import QueueLaneHealth
+
+    class _Repo(FakeJobRepo):
+        async def queue_lane_health(self):
+            return {"cpu": QueueLaneHealth(expired_leases=2)}
+
+    health = await JobService(FakeTSM(), job_repo=_Repo([])).get_queue_lane_health()
+
+    assert health == {lane: QueueLaneHealth(expired_leases=2 if lane == "cpu" else 0) for lane in QUEUE_LANES}
+    assert await JobService(FakeTSM(), job_repo=None).get_queue_lane_health() == dict.fromkeys(
+        QUEUE_LANES, QueueLaneHealth()
+    )
+
+
+@pytest.mark.asyncio
 async def test_queue_lane_stats_without_a_job_repo_are_every_lane_empty():
     from core.models.catalog import QUEUE_LANES
 
@@ -2324,7 +2341,9 @@ def sent_callbacks(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(sent_callbacks):
+async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(monkeypatch, sent_callbacks):
+    counted: list[str] = []
+    monkeypatch.setattr("services.orchestrators.job_service.record_document_terminal", counted.append)
     repo = _UnservedRepo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
     service = JobService(None, job_repo=repo)
 
@@ -2333,6 +2352,7 @@ async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_th
 
     assert (outcome.failed, outcome.remaining) == (3, 0)
     assert sent_callbacks == ["a", "b", "c"]
+    assert counted == ["FAILED"] * 3
 
 
 @pytest.mark.asyncio
