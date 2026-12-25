@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from core.utils.exceptions import ValidationError
 
 
 class _AsyncContext:
@@ -268,3 +269,47 @@ def test_row_to_dict_exposes_chunk_count_as_catalog_data():
     result = PgDocumentRepository._row_to_dict(row)
 
     assert result["chunk_count"] == 9
+
+
+@pytest.mark.asyncio
+async def test_auto_create_refuses_a_reserved_partition_name():
+    from services.persistence.document_repo import PgDocumentRepository
+
+    pool = _FakePool()
+    repo = PgDocumentRepository(pool_getter=lambda: pool)
+
+    with pytest.raises(ValidationError, match="reserved") as exc:
+        await repo.add_file_to_partition(file_id="f1", partition="all", user_id=42)
+    assert (exc.value.status_code, exc.value.code) == (400, "RESERVED_PARTITION_NAME")
+    assert pool.conn.executed == []
+
+
+class _RacedConn(_FakeConn):
+    """The file row is free at the check, then another writer's row refuses the INSERT."""
+
+    def __init__(self):
+        super().__init__(partition_exists=True)
+        self.fetched: list[str] = []
+
+    async def fetchval(self, query: str, *params):
+        self.fetched.append(query)
+        return await super().fetchval(query, *params)
+
+    async def execute(self, query: str, *params):
+        self.executed.append((query, params))
+        # What Postgres answers when ON CONFLICT ... DO NOTHING skipped the row.
+        return "INSERT 0 0" if "INSERT INTO files" in query else "INSERT 0 1"
+
+
+@pytest.mark.asyncio
+async def test_a_file_id_taken_after_the_check_reports_the_row_as_existing():
+    from services.persistence.document_repo import PgDocumentRepository
+
+    pool = _FakePool()
+    pool.conn = _RacedConn()
+    repo = PgDocumentRepository(pool_getter=lambda: pool)
+
+    assert await repo.add_file_to_partition(file_id="f1", partition="p", user_id=42, quota_reservation_id="r1") is False
+    # Neither the reservation nor the count is touched for a row not written.
+    assert not any("file_quota_reservations" in query for query in pool.conn.fetched)
+    assert not any("file_count" in query for query, _ in pool.conn.executed)

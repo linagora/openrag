@@ -278,6 +278,15 @@ groups:
         # last query is reporting "nobody looked recently", not "it is fixed".
         # A longer window keeps it up between sporadic hits. It still cannot
         # distinguish the two — see the runbook.
+        #
+        # openrag_retrieval_stale_chunks_dropped_total (chunks of an older version
+        # of a file the catalog does know) is deliberately NOT in this rule. A
+        # replace that succeeds still drops some for a moment: the new version's
+        # chunks until its catalog commit (the catalog doesn't carry their stamp
+        # yet), and the old version's from that commit until its cleanup runs.
+        # increase() over an hour would hold a critical alert up for an hour
+        # after every such replace. The stale counter is on the service dashboard,
+        # logged, and in the runbook instead.
         expr: sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) > 0
         for: {{ $for.OpenRagCatalogDriftDetected }}
         labels:

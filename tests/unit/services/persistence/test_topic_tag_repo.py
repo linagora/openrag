@@ -102,3 +102,20 @@ async def test_search_is_partition_scoped_and_case_insensitive():
     assert "WHERE partition = $1 AND normalized_tag = $2" in query
     assert "LIMIT $3" in query
     assert params == ("tenant-a", "finance", 3)
+
+
+@pytest.mark.asyncio
+async def test_a_tag_loses_the_characters_postgres_refuses():
+    """A NUL or half a surrogate pair, which a model's JSON can escape, would fail the whole write."""
+    from services.persistence.topic_tag_repo import PgTopicTagRepository
+
+    pool = _FakePool()
+    pool._fetchval_result = 2
+    repo = PgTopicTagRepository(pool_getter=lambda: pool)
+
+    await repo.bulk_insert(
+        [{"document_id": "f", "partition": "p", "tag": tag} for tag in ("fin\x00ance", "risk \ud83d", "\x00")]
+    )
+
+    [(_, params)] = pool.executed
+    assert params[2:] == (["finance", "risk"], ["finance", "risk"])

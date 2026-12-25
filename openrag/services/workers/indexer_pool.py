@@ -4,21 +4,36 @@ import asyncio
 import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import ray
 from core.config.model_endpoints import CONTROL_EXTRA_KEYS, DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
 from core.config.root import Settings
-from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
+from core.models.catalog import (
+    CONTENT_CLAIM_TOKEN_METADATA_KEY,
+    FILE_FENCE_RENEW_INTERVAL_SECONDS,
+    FILE_FENCE_TTL_SECONDS,
+    FileFenceKind,
+)
+from core.observability.file_fence_metrics import record_file_fence_renewal_failure, start_file_fence_series
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
+from core.ports.object_store import ObjectStore
+from core.ports.task_state import TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
-from services.workers.failure_reporting import submit_task_failure
+from core.utils.failure_kind import classify_failure
+from core.utils.object_keys import LEGACY, UPLOADS, parse_key
+from services.storage.originals import originals_cleaner_for
+from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
 from services.workers.indexing_callback import send_indexing_callback
+from services.workers.ray_task_state import RayTaskState
 from services.workers.ray_utils import retry_idempotent_ray_actor_method
+from services.workers.stage_progress_manager import TASK_STAGE_PROGRESS_MANAGER_NAME
 from services.workers.worker_lease import (
     end_worker_lease,
     keep_worker_lease,
@@ -69,7 +84,41 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # replacement changes the actor id the previous generation's handles point at.
 # v14: workers emit stage history and stamp its tracking version; old detached
 # workers are reused by name and would keep settling jobs without that history.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v14"
+# v15: worker lease renewals carry compact stage snapshots; old actors cannot
+# supply fresh live progress to the TaskStateManager.
+# v16: new workers also publish snapshots to a separate short-lived store when
+# an older detached TaskStateManager is safely reused during rollout.
+# v17: workers index .xlsx/.xlsm through the streaming workbook parser. New API
+# replicas accept those uploads, while a v16 worker reused by name does not know
+# the extension: detect_content_type falls back to TEXT and decode_bytes decodes
+# the ZIP without raising, so the binary would be indexed as text.
+# v19 combines two independent v18 contracts: preserving unsettled terminal
+# outcomes and using has_object_ref for worker-ref ownership. Neither v18 actor
+# generation can safely be reused with the combined worker and task-state API.
+# v20: submit and process_file take fence_holder_id (#1430); a v19 worker
+# rejects it, and a v19 pool would never renew the fence.
+# v21 combines v20 with the #664 contract: workers consume the upload's
+# file-quota reservation at the catalog insert. A v20 worker reused by name
+# counts the file without consuming the slot, so the upload is counted twice
+# until its task settles and the user's next upload can be refused; a worker
+# from a v20 build of #664 alone would not take fence_holder_id.
+# v22: the API accepts .xls uploads, which an old worker would parse as text.
+# v23: error callbacks carry error_code and retryable (#1536); a detached v22
+# worker reused by name on an external Ray cluster would keep sending neither.
+# v24: the pipeline sets Document.extract_images before the parse (#1533); a
+# detached v23 worker reused by name on an external Ray cluster would not.
+# v25: workers read, delete and write uploads through the object store. A v24
+# worker reused by name deletes an upload not kept after indexing by its path,
+# leaving the store's hidden .meta file beside it, which the orphan scan never
+# lists.
+# v26: workers build the upload store from UPLOAD_STORE, S3 included, and hand
+# the parser pools the upload's key. A v25 worker reused by name builds the
+# filesystem store whatever the setting, and can't read an upload kept in a
+# bucket.
+# v27: process_file takes callback_metadata, what the callback echoes when a
+# replace indexes the previous version's metadata too (#1425). A v26 worker
+# reused by name rejects it.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v27"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -112,16 +161,39 @@ def _catalog_rdb_config(settings: Settings) -> Any:
     return catalog_rdb_config(settings)
 
 
-@ray.remote
-class IndexerWorkerActor:
-    """Thin Ray actor wrapping ``IndexerWorker`` — one instance per pool slot.
+class IndexingRuntime:
+    """What indexing a file needs besides its task state, without Ray.
 
-    A worker runs up to ``ray.indexer.max_tasks_per_worker`` files concurrently
-    (its Ray ``max_concurrency``). ``IndexerPool`` holds ``ray.indexer.pool_size``
-    of these and load-balances across them.
+    The Ray path's worker actor (:class:`IndexerWorkerActor`) and the queue
+    worker both run files through it: the pipeline and the repositories, the
+    model-endpoint registry kept fresh from the database, the partition's
+    prompts, the workspace attachment and the upload's settlement. The task's
+    state is the caller's: it builds the :class:`IndexerWorker` with its own
+    :class:`~core.ports.task_state.TaskStatePort` (:meth:`build_worker`).
+
+    With no argument it builds everything from ``load_config()``, as the Ray
+    actor does in its own process. A process that has the API's service
+    container passes the container's settings, stores and services instead
+    (``di.indexing_runtime.create_indexing_runtime``), so the registry, the
+    prompts and the database pool are the container's. An injected catalog
+    store is opened again by :meth:`_ensure_catalog`, which is a no-op once
+    it is open.
+
+    ``pdf_engines`` is where PDFs convert: on the Ray pools (``"ray"``, the
+    actor's default) or in this process (``"local"``, a runtime without Ray).
     """
 
-    def __init__(self, namespace: str = "openrag") -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        pdf_engines: Literal["ray", "local"] = "ray",
+        catalog_store: Any = None,
+        vector_store: Any = None,
+        upload_store: ObjectStore | None = None,
+        model_endpoint_service: Any = None,
+        prompt_service: Any = None,
+    ) -> None:
         import services.inference.ollama_client  # noqa: F401
         import services.inference.vllm_client  # noqa: F401
         from core.config import load_config
@@ -129,6 +201,7 @@ class IndexerWorkerActor:
         from core.utils.logging import get_logger
         from services.storage.milvus_store import MilvusVectorStore
         from services.storage.postgres_store import PostgresStore
+        from services.storage.upload_store import upload_store_for
         from services.workers.parsers.parser_dispatcher import (
             build_caption_vlm,
             build_parser_dispatcher,
@@ -137,8 +210,9 @@ class IndexerWorkerActor:
         )
         from services.workers.pipeline_builder import build_indexing_pipeline
 
-        self._namespace = namespace
-        cfg = load_config()
+        cfg = settings if settings is not None else load_config()
+        # The same store the API wrote the upload to, built from the same settings.
+        self._upload_store = upload_store if upload_store is not None else upload_store_for(cfg)
         # Indexing is where PDFs are parsed in bulk, so the PyMuPDF pool lives
         # here; the API replicas keep the dedicated thread (#997).
         configure_pymupdf_pool(cfg)
@@ -146,6 +220,7 @@ class IndexerWorkerActor:
             cfg,
             transcription_prompt_resolver=self._resolve_transcription_prompt,
             transcription_endpoint_resolver=self._resolve_transcription_endpoint,
+            pdf_engines=pdf_engines,
         )
         parser_factory = _build_parser_factory(parser)
         vlm = build_caption_vlm(cfg)
@@ -177,9 +252,7 @@ class IndexerWorkerActor:
             ),
             DEFAULT_PROVIDER,
         )
-        self._vector_store = MilvusVectorStore(cfg.vectordb)
-        task_state_manager = ray.get_actor("TaskStateManager", namespace=self._namespace)
-        self._task_state_manager = task_state_manager
+        self._vector_store = vector_store if vector_store is not None else MilvusVectorStore(cfg.vectordb)
         pipeline = build_indexing_pipeline(
             parser=parser,
             chunker=chunker,
@@ -202,9 +275,14 @@ class IndexerWorkerActor:
             # gate than the gate will ever admit at once.
             caption_concurrency=cfg.semaphore.vlm_semaphore,
             save_markdown=cfg.loader.save_markdown,
-            data_dir=cfg.paths.data_dir,
+            upload_store=self._upload_store,
         )
-        self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
+        self._catalog_store = (
+            catalog_store
+            if catalog_store is not None
+            else PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
+        )
+        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo, self._upload_store)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
         # Model-endpoint registry hydration. Unlike the API process, the indexer
@@ -214,9 +292,9 @@ class IndexerWorkerActor:
         # _ensure_registry_fresh. The factories above hold a live reference to
         # cfg.models.* so in-place hydration becomes visible to them.
         # Instance-level logger: kept off the module so Ray's by-value pickling
-        # of this actor class never drags in loguru's enqueue SimpleQueue (a
-        # module-global logger referenced by a method makes the class
-        # unpicklable). Created here, in the actor process, it is never pickled.
+        # of the actor class, this base included, never drags in loguru's
+        # enqueue SimpleQueue (a module-global logger referenced by a method
+        # makes the class unpicklable). Created in the process, never pickled.
         self._logger = get_logger()
         self._cfg = cfg
         # One actor can process several files concurrently, so the preset
@@ -232,31 +310,59 @@ class IndexerWorkerActor:
         # type but the legacy config block can still serve the default endpoint.
         self._has_default_fallbacks = _default_fallbacks(cfg)
         self._has_default_fallback = self._has_default_fallbacks["llm"]
-        self._model_endpoint_service: Any = None
-        self._prompt_service: Any = None
+        # Built on first use from the catalog store unless the caller passed its own.
+        self._model_endpoint_service: Any = model_endpoint_service
+        self._prompt_service: Any = prompt_service
         self._registry_loaded_at: float | None = None
         self._last_miss_reload_at: float | None = None
         self._last_miss_reload_key: tuple[tuple[str, tuple[str, ...]], ...] | None = None
         self._registry_lock = asyncio.Lock()
         self._registry_reload_task: asyncio.Task[None] | None = None
-        # Held here too: a pre-flight failure below runs before the worker's own
-        # except block, so it must report its own terminal state and callback.
-        self._tsm = task_state_manager
-        self._worker = IndexerWorker(
-            pipeline=pipeline,
-            task_state_manager=task_state_manager,
+        self._pipeline = pipeline
+        # Read only for an upload stored before its key said whether it is
+        # kept (``legacy/``): see ``settle_upload``.
+        self._save_uploaded_files = cfg.loader.save_uploaded_files
+        if cfg.loader.file_fences == "postgres":
+            # This worker's refused commits and renewals are counted from 0.
+            start_file_fence_series()
+
+    async def check_dependencies(self, *, embedder_name: str | None) -> None:
+        """Check that the vector store answers and the file's embedder embeds, before parsing it.
+
+        A file that would wait on a service that is down fails as a
+        ``dependency`` failure here, without a parse per retry. A vector store
+        error that isn't already one of OpenRag's is raised as
+        :class:`~core.utils.exceptions.VDBConnectionError`.
+        """
+        from core.utils.exceptions import OpenRAGError, VDBConnectionError
+
+        check_health = getattr(self._vector_store, "check_health", None)
+        if check_health is not None:
+            try:
+                await check_health()
+            except OpenRAGError:
+                raise
+            except Exception as exc:
+                raise VDBConnectionError(f"The vector store did not answer: {exc}") from exc
+        check_embedder = getattr(self._pipeline, "check_embedder", None)
+        if check_embedder is not None:
+            await check_embedder(embedder_name)
+
+    def build_worker(self, task_state: TaskStatePort, *, max_active_tasks: int) -> IndexerWorker:
+        """The worker that runs this runtime's files, reporting through ``task_state``."""
+        return IndexerWorker(
+            pipeline=self._pipeline,
+            task_state=task_state,
             document_repo=self._catalog_store.document_repo,
             topic_tag_repo=self._catalog_store.topic_tag_repo,
             job_repo=self._catalog_store.job_repo,
+            file_fence_repo=self._catalog_store.file_fence_repo,
             vector_store=self._vector_store,
-            collection=cfg.vectordb.collection_name,
-            stage_writer_max_active_tasks=cfg.ray.indexer.max_tasks_per_worker,
+            collection=self._cfg.vectordb.collection_name,
+            stage_writer_max_active_tasks=max_active_tasks,
+            originals_cleaner=self._originals_cleaner,
+            upload_store=self._upload_store,
         )
-        # When False (e.g. Twake, which keeps its own copy), the raw upload is
-        # purged from ``paths.data_dir`` once indexing settles. Enforced at this
-        # actor boundary — not in the worker — so cleanup also covers failures
-        # that never reach the worker (catalog/registry init, state updates).
-        self._save_uploaded_files = cfg.loader.save_uploaded_files
 
     async def _ensure_catalog(self) -> None:
         if self._catalog_initialized:
@@ -493,6 +599,180 @@ class IndexerWorkerActor:
                 self._logger.warning(f"Prompt resolution failed for '{prompt_type}' (partition={partition}): {exc}")
         return resolved
 
+    async def prepare(
+        self,
+        *,
+        path: str,
+        metadata: dict[str, Any],
+        partition: str,
+        indexation_config: dict[str, Any] | None,
+        embedder_name: str | None,
+    ) -> dict[str, str]:
+        """Get ready to run a file: the catalog, its model endpoints, its prompts. Returns the prompts.
+
+        The registry is reloaded when an endpoint the file needs is missing, or
+        stale, and right away when its embedder was edited. The enrichment-stage
+        prompts are resolved once for the file (partition override, then global
+        default, then disk seed), so per-chunk work reuses one resolved string
+        instead of hitting the database per chunk.
+        """
+        from services.workers.parsers.parser_dispatcher import routes_to_openai_audio_loader
+
+        await self._ensure_catalog()
+        await self._ensure_registry_fresh(
+            _required_model_endpoint_names(
+                indexation_config,
+                embedder_name,
+                include_selected_stt=routes_to_openai_audio_loader(
+                    self._cfg,
+                    _display_filename(path, metadata),
+                    metadata.get("mimetype"),
+                ),
+            )
+        )
+        await self._reload_if_embedder_edited(embedder_name)
+        return await self._resolve_ingest_prompts(partition, indexation_config or {})
+
+    async def holds_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> bool:
+        """Whether this task still holds the file's fence; always True without fences."""
+        if not holder_id or not file_id or self._catalog_store.file_fence_repo is None:
+            return True
+        fence = await self._catalog_store.file_fence_repo.get(partition=partition, file_id=file_id)
+        return fence is not None and fence.holder_id == holder_id
+
+    async def attach_to_workspaces(
+        self,
+        *,
+        task_id: str,
+        partition: str,
+        file_id: str,
+        workspace_ids: list[str],
+        fence_holder_id: str | None,
+        queue_attempt: tuple[int, str] | None = None,
+    ) -> None:
+        """Attach an indexed file to its workspaces, its last write; or keep it on its own if one fails.
+
+        ``queue_attempt`` is ``(attempt, lease_owner)`` for a queue job: each
+        insert checks the attempt still holds the job (its id is
+        ``task_id``), and an attempt that doesn't writes nothing more, not
+        even the file's independent ownership: ``FileFenceLostError`` is raised.
+        """
+        from core.utils.exceptions import FileFenceLostError
+
+        token = (task_id, *queue_attempt) if queue_attempt is not None else None
+        # Every write of the attachment carries it: the inserts, then the file's ownership either way.
+        guarded = {"queue_attempt": token} if token is not None else {}
+        results = await asyncio.gather(
+            *(
+                self._catalog_store.workspace_repo.add_files_to_workspace(partition, workspace_id, [file_id], **guarded)
+                for workspace_id in workspace_ids
+            ),
+            return_exceptions=True,
+        )
+        cancelled = next((result for result in results if isinstance(result, asyncio.CancelledError)), None)
+        if cancelled is not None:
+            raise cancelled
+        stale = next((result for result in results if isinstance(result, FileFenceLostError)), None)
+        if stale is not None:
+            raise stale
+        failures = [
+            (workspace_id, result)
+            for workspace_id, result in zip(workspace_ids, results, strict=True)
+            if isinstance(result, Exception) or result
+        ]
+        if not failures:
+            await self._catalog_store.document_repo.finalize_file_workspace_ownership(
+                file_id, partition, workspace_ids, **guarded
+            )
+            return
+        protected = await self._catalog_store.document_repo.mark_file_independently_indexed(
+            file_id, partition, **guarded
+        )
+        if not protected and not await self.holds_file_fence(
+            partition=partition, file_id=file_id, holder_id=fence_holder_id
+        ):
+            # A delete took the file over once it was indexed:
+            # there is nothing left to attach or protect.
+            self._logger.bind(file_id=file_id, partition=partition, task_id=task_id).info(
+                "File deleted during its workspace attachment."
+            )
+            return
+        if not protected:
+            raise RuntimeError(f"Cannot protect indexed file '{file_id}': cleanup already started or file missing")
+        for workspace_id, error in failures:
+            # Bound, not passed to warning(): keyword arguments make loguru
+            # str.format the message, which holds the exception text.
+            reason = {"error_reason": failure_reason_from_exception(error)} if isinstance(error, Exception) else {}
+            self._logger.bind(
+                file_id=file_id,
+                partition=partition,
+                task_id=task_id,
+                workspace_id=workspace_id,
+                **reason,
+            ).warning(
+                f"Failed to attach indexed file to workspace '{workspace_id}'; file retained independently: {error}"
+            )
+
+    @contextmanager
+    def indexation_config_active(self, indexation_config: dict[str, Any] | None) -> Iterator[None]:
+        """Make ``indexation_config`` the running file's, for the resolvers that read it (STT, ASR prompt)."""
+        token = self._active_indexation_config.set(indexation_config)
+        try:
+            yield
+        finally:
+            self._active_indexation_config.reset(token)
+
+    async def settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
+        """Delete a settled task's upload if its key says it isn't kept, or if its job failed.
+
+        The key, not this worker's ``SAVE_UPLOADED_FILES``: a worker reused by
+        name keeps the value it was created with, and a ``helm upgrade``
+        changing the setting doesn't restart it. An ``uploads/`` key goes
+        whatever the outcome. An ``originals/`` one stays, unless the job
+        failed and no row references it: the job may have written its row
+        before it failed. A ``legacy/`` upload, stored before a key said
+        which, follows the setting.
+        """
+        store = self._upload_store
+        if store is None:
+            return
+        key = store.key_of({"object_key": object_key, "source": path})
+        if key is None:
+            self._logger.warning(
+                f"The upload store doesn't keep {path}, so the task's upload was not deleted. "
+                "Does this worker's DATA_DIR resolve to the API's?"
+            )
+            return
+        prefix = parse_key(key).prefix
+        if prefix == UPLOADS or (prefix == LEGACY and not self._save_uploaded_files):
+            await delete_uploaded_file(store, key, self._logger)
+        elif not succeeded and self._originals_cleaner is not None:
+            await self._originals_cleaner.delete_unreferenced([key])
+
+
+@ray.remote
+class IndexerWorkerActor(IndexingRuntime):
+    """Thin Ray actor wrapping ``IndexerWorker`` — one instance per pool slot.
+
+    A worker runs up to ``ray.indexer.max_tasks_per_worker`` files concurrently
+    (its Ray ``max_concurrency``). ``IndexerPool`` holds ``ray.indexer.pool_size``
+    of these and load-balances across them.
+    """
+
+    def __init__(self, namespace: str = "openrag") -> None:
+        self._namespace = namespace
+        super().__init__()
+        task_state_manager = ray.get_actor("TaskStateManager", namespace=self._namespace)
+        self._task_state_manager = task_state_manager
+        self._stage_progress_manager = self._get_stage_progress_manager()
+        # Held here too: a pre-flight failure below runs before the worker's own
+        # except block, so it must report its own terminal state and callback.
+        self._tsm = task_state_manager
+        self._worker = self.build_worker(
+            RayTaskState(task_state_manager, job_repo=self._catalog_store.job_repo),
+            max_active_tasks=self._cfg.ray.indexer.max_tasks_per_worker,
+        )
+
     async def process_file(
         self,
         *,
@@ -508,13 +788,26 @@ class IndexerWorkerActor:
         callback_url: str | None = None,
         callback_token: str | None = None,
         require_existing_partition: bool = False,
+        fence_holder_id: str | None = None,
+        object_key: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
+        # What the callback echoes: the request's own metadata, when a replace
+        # added the previous version's keys to the metadata indexed.
+        if callback_metadata is None:
+            callback_metadata = worker_metadata
+        stage_progress_manager = self._get_stage_progress_manager()
         # Started before anything else, so the first renewal also tells the
         # task state this task left the actor's queue. Until the finally below,
         # a renewal answered False cancels this task.
         working = True
+        succeeded = False
+        fence_file_id = str(metadata.get("file_id") or "")
+        # The workspace attachment below is the file's last write.
+        attachment_follows = bool(workspace_ids) and not replace and bool(fence_file_id)
+        fence_renewal: asyncio.Task | None = None
         lease_started = asyncio.Event()
         worker_lease = asyncio.create_task(
             keep_worker_lease(
@@ -524,8 +817,22 @@ class IndexerWorkerActor:
                 logger=self._logger,
                 started=lease_started,
                 is_working=lambda: working,
+                snapshot_provider=lambda: self._worker.get_stage_progress_snapshot(task_id),
+                stage_progress_sink=getattr(
+                    getattr(stage_progress_manager, "set_snapshot", None),
+                    "remote",
+                    None,
+                ),
             )
         )
+
+        def stop_lease_interrupting() -> None:
+            # A failure being reported must not be stopped by the lease: the
+            # handler below would report the lost lease as a second failure, log
+            # and notify again, and overwrite the recorded reason.
+            nonlocal working
+            working = False
+
         try:
             try:
                 # A pickup the task state refuses (a task cancelled or abandoned
@@ -534,43 +841,60 @@ class IndexerWorkerActor:
                 await wait_for_worker_lease_start(lease_started, worker_lease)
                 await self._await_worker_ref_registration(task_id)
                 await self._ensure_catalog()
-                from services.workers.parsers.parser_dispatcher import routes_to_openai_audio_loader
-
-                await self._ensure_registry_fresh(
-                    _required_model_endpoint_names(
-                        indexation_config,
-                        embedder_name,
-                        include_selected_stt=routes_to_openai_audio_loader(
-                            self._cfg,
-                            _display_filename(path, metadata),
-                            metadata.get("mimetype"),
-                        ),
+                if fence_holder_id:
+                    # The pool renews the fence too, but only while the pool
+                    # actor lives; this renewal lives as long as the work.
+                    fence_renewal = asyncio.create_task(
+                        self._worker.keep_file_fence_alive(
+                            partition=partition, file_id=fence_file_id, holder_id=fence_holder_id
+                        )
                     )
+                resolved_prompts = await self.prepare(
+                    path=path,
+                    metadata=metadata,
+                    partition=partition,
+                    indexation_config=indexation_config,
+                    embedder_name=embedder_name,
                 )
-                await self._reload_if_embedder_edited(embedder_name)
-                # Resolve the enrichment-stage prompts once for this file (partition
-                # override → global default → disk seed). Done here, at the job
-                # boundary, so per-chunk work reuses one resolved string instead of
-                # hitting the DB per chunk.
-                resolved_prompts = await self._resolve_ingest_prompts(partition, indexation_config or {})
             except Exception as exc:
                 # Not BaseException: a cancellation here must not notify or be
                 # reported as failed (same rule as set_failed_if_not_cancelled).
+                stop_lease_interrupting()
+                await self._worker.release_file_fence(
+                    partition=partition, file_id=str(metadata.get("file_id") or ""), holder_id=fence_holder_id
+                )
                 await self._report_task_failure(
                     task_id,
                     exc,
                     traceback.format_exc(),
                     partition=partition,
-                    worker_metadata=worker_metadata,
+                    callback_metadata=callback_metadata,
                     callback_url=callback_url,
                     callback_token=callback_token,
                 )
                 raise
+            file_id = metadata.get("file_id", "")
+
+            async def attach_to_workspaces() -> None:
+                await self.attach_to_workspaces(
+                    task_id=task_id,
+                    partition=partition,
+                    file_id=file_id,
+                    workspace_ids=workspace_ids,
+                    fence_holder_id=fence_holder_id,
+                )
+
+            # With a Postgres fence the attachment runs inside the worker's run,
+            # before the fence is released and the task reported COMPLETED: a
+            # client that reacts to the outcome must find the file fully written
+            # and free. Without one, the run is reported first, as before.
+            attach_inside_run = attachment_follows and bool(fence_holder_id)
             token = self._active_indexation_config.set(indexation_config)
             try:
                 result = await self._worker.process_file(
                     task_id=task_id,
                     path=path,
+                    object_key=object_key,
                     metadata=worker_metadata,
                     partition=partition,
                     user=user,
@@ -580,45 +904,31 @@ class IndexerWorkerActor:
                     embedder_name=embedder_name,
                     callback_url=callback_url,
                     callback_token=callback_token,
+                    callback_metadata=callback_metadata,
                     require_existing_partition=require_existing_partition,
                     resolved_prompts=resolved_prompts,
+                    on_failure_report=stop_lease_interrupting,
+                    fence_holder_id=fence_holder_id,
+                    before_success=attach_to_workspaces if attach_inside_run else None,
                 )
             finally:
                 self._active_indexation_config.reset(token)
-            file_id = metadata.get("file_id", "")
-            if workspace_ids and not replace and file_id:
-                results = await asyncio.gather(
-                    *(
-                        self._catalog_store.workspace_repo.add_files_to_workspace(partition, workspace_id, [file_id])
-                        for workspace_id in workspace_ids
-                    ),
-                    return_exceptions=True,
-                )
-                cancelled = next((result for result in results if isinstance(result, asyncio.CancelledError)), None)
-                if cancelled is not None:
-                    raise cancelled
-                failures = [
-                    (workspace_id, result)
-                    for workspace_id, result in zip(workspace_ids, results, strict=True)
-                    if isinstance(result, Exception) or result
-                ]
-                if failures:
-                    protected = await self._catalog_store.document_repo.mark_file_independently_indexed(
-                        file_id, partition
+                if attach_inside_run:
+                    # The worker releases after the attachment, but not when a
+                    # cancellation stops it there. Releasing twice is harmless.
+                    await self._worker.release_file_fence(
+                        partition=partition, file_id=fence_file_id, holder_id=fence_holder_id
                     )
-                    if not protected:
-                        raise RuntimeError(
-                            f"Cannot protect indexed file '{file_id}': cleanup already started or file missing"
-                        )
-                    for workspace_id, error in failures:
-                        self._logger.warning(
-                            f"Failed to attach indexed file to workspace '{workspace_id}'; "
-                            f"file retained independently: {error}"
-                        )
-                else:
-                    await self._catalog_store.document_repo.finalize_file_workspace_ownership(
-                        file_id, partition, workspace_ids
+            if attachment_follows and not attach_inside_run:
+                try:
+                    await attach_to_workspaces()
+                except Exception as exc:
+                    # The file is already indexed and reported COMPLETED by the worker.
+                    self._logger.bind(file_id=file_id, partition=partition, task_id=task_id).opt(exception=exc).error(
+                        "Workspace attachment failed after indexing.", error_reason=failure_reason_from_exception(exc)
                     )
+                    raise
+            succeeded = True
             return result
         except asyncio.CancelledError:
             # The lease stopped this worker because the task state stopped
@@ -627,12 +937,15 @@ class IndexerWorkerActor:
             if lost is None:
                 raise
             asyncio.current_task().uncancel()
+            await self._worker.release_file_fence(
+                partition=partition, file_id=str(metadata.get("file_id") or ""), holder_id=fence_holder_id
+            )
             await self._report_task_failure(
                 task_id,
                 lost,
                 "".join(traceback.format_exception(lost)),
                 partition=partition,
-                worker_metadata=worker_metadata,
+                callback_metadata=callback_metadata,
                 callback_url=callback_url,
                 callback_token=callback_token,
             )
@@ -642,6 +955,8 @@ class IndexerWorkerActor:
             # earlier was delivered to the work above, and none can land in
             # the claim release or the lease teardown below.
             working = False
+            if fence_renewal is not None:
+                fence_renewal.cancel()
             content_sha256 = metadata.get("content_sha256")
             file_id = metadata.get("file_id")
             if content_sha256 and file_id and content_claim_token:
@@ -655,17 +970,51 @@ class IndexerWorkerActor:
                     )
                 except Exception as exc:  # noqa: BLE001 - stale claims expire automatically
                     self._logger.warning(f"Failed to release content deduplication claim for {file_id}: {exc}")
-            # Purge the raw upload (when configured) after indexing settles —
-            # success or failure. Enforced here rather than in the worker so it
-            # also covers pre-processing failures (catalog/registry init, or the
-            # SERIALIZING state update) that never enter the worker's try block.
+            # Settle the upload once indexing has, success or failure. Done
+            # here rather than in the worker so it also covers pre-processing
+            # failures (catalog/registry init, or the SERIALIZING state update)
+            # that never enter the worker's try block.
             try:
-                if not self._save_uploaded_files:
-                    await delete_uploaded_file(path, self._logger)
+                await self.settle_upload(object_key, path, succeeded=succeeded)
             finally:
                 worker_lease.cancel()
-                await asyncio.gather(worker_lease, return_exceptions=True)
+                await asyncio.gather(
+                    worker_lease, *([fence_renewal] if fence_renewal is not None else []), return_exceptions=True
+                )
                 await end_worker_lease(self._task_state_manager, task_id, logger=self._logger)
+                await self._remove_stage_progress_snapshot(task_id)
+
+    async def _remove_stage_progress_snapshot(self, task_id: str) -> None:
+        manager = getattr(self, "_stage_progress_manager", None)
+        remote = getattr(getattr(manager, "remove_snapshot", None), "remote", None)
+        if remote is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.gather(remote(task_id)), timeout=2.0)
+        except Exception as exc:  # noqa: BLE001 - expired snapshots are still bounded
+            self._logger.warning(
+                f"Failed to remove live stage progress for task {task_id}: {type(exc).__name__}: {exc}"
+            )
+
+    def _get_stage_progress_manager(self) -> Any | None:
+        """Connect to the optional progress sidecar when it is available."""
+        manager = getattr(self, "_stage_progress_manager", None)
+        if manager is not None:
+            return manager
+        try:
+            manager = ray.get_actor(TASK_STAGE_PROGRESS_MANAGER_NAME, namespace=self._namespace)
+        except ValueError:
+            return None
+        except Exception as exc:  # noqa: BLE001 - live progress is an optional sidecar
+            logger = getattr(self, "_logger", None)
+            if logger is None:
+                from core.utils.logging import get_logger
+
+                logger = get_logger()
+            logger.warning(f"Failed to connect to optional stage progress sidecar: {type(exc).__name__}: {exc}")
+            return None
+        self._stage_progress_manager = manager
+        return manager
 
     async def close_stage_writer(self) -> None:
         """Drain this worker's bounded stage-history queue before retirement."""
@@ -678,45 +1027,58 @@ class IndexerWorkerActor:
         tb: str,
         *,
         partition: str,
-        worker_metadata: dict[str, Any],
+        callback_metadata: dict[str, Any],
         callback_url: str | None,
         callback_token: str | None,
     ) -> None:
+        error_reason = failure_reason_from_exception(exc)
+        log = self._logger.bind(file_id=callback_metadata.get("file_id", ""), partition=partition, task_id=task_id)
         try:
             was_failed = await retry_idempotent_ray_actor_method(
                 lambda: submit_task_failure(
                     self._tsm,
                     task_id,
                     tb,
-                    failure_reason_from_exception(exc),
+                    error_reason,
                 ),
                 task_description=f"set_failed_if_not_cancelled({task_id})",
             )
+        except asyncio.CancelledError:
+            log_interrupted_failure(log, exc, error_reason)
+            raise
         except Exception:
             was_failed = True
         if was_failed:
+            log_task_failure(log, exc, error_reason)
             await send_indexing_callback(
                 callback_url,
                 partition,
-                worker_metadata.get("file_id", ""),
+                callback_metadata.get("file_id", ""),
                 "error",
-                worker_metadata,
+                callback_metadata,
                 callback_token=callback_token,
+                failure=classify_failure(exc),
             )
 
     async def _await_worker_ref_registration(self, task_id: str) -> None:
         """Do not start indexing until cancellation can target this worker."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _WORKER_REF_REGISTRATION_TIMEOUT_SECONDS
+        # has_object_ref keeps this worker from borrowing its own task's ref
+        # (see TaskStateManager.has_object_ref); a TSM from an older release
+        # lacks it, and a real handle raises AttributeError for it then.
+        has_ref = getattr(getattr(self._task_state_manager, "has_object_ref", None), "remote", None)
+        method = "has_object_ref" if has_ref is not None else "get_object_ref"
+        poll = has_ref or self._task_state_manager.get_object_ref.remote
         while loop.time() < deadline:
             remaining = max(0.01, deadline - loop.time())
             object_ref = await retry_idempotent_ray_actor_method(
-                lambda: self._task_state_manager.get_object_ref.remote(task_id),
+                lambda: poll(task_id),
                 recovery_timeout=remaining,
-                task_description=f"get_object_ref({task_id}) before indexing",
+                task_description=f"{method}({task_id}) before indexing",
             )
             ref = object_ref.get("ref") if isinstance(object_ref, dict) else object_ref
-            if ref is not None:
+            if ref is not None and ref is not False:
                 return
             await asyncio.sleep(min(_WORKER_REF_REGISTRATION_POLL_SECONDS, remaining))
 
@@ -780,6 +1142,10 @@ class IndexerPool:
         self._release_tasks: set[asyncio.Task[Any]] = set()
         self._claim_store: Any = None
         self._claim_store_lock = asyncio.Lock()
+        # task id -> (partition, file_id, holder id) of each file fence held
+        # by a task submitted here and not settled yet.
+        self._held_fences: dict[str, tuple[str, str, str]] = {}
+        self._fence_renewal: asyncio.Task[Any] | None = None
         self._namespace = namespace
         self._task_state_manager: Any = None
 
@@ -837,8 +1203,12 @@ class IndexerPool:
                 "content_sha256": str(content_sha256),
                 "claim_token": str(claim_token),
             }
+        fence_holder_id = kwargs.get("fence_holder_id")
+        fence = None
+        if fence_holder_id and file_id:
+            fence = (str(kwargs.get("partition") or ""), str(file_id), str(fence_holder_id))
         if not self._accepting_tasks:
-            await self._guard_prelaunch_rejection(task_id, claim)
+            await self._guard_prelaunch_rejection(task_id, claim, fence)
             raise RuntimeError("IndexerPool is draining and cannot accept new tasks")
         idx = min(range(len(self._workers)), key=self._inflight.__getitem__)
         # Reserve the slot before the await below, so a concurrent submit picks
@@ -856,9 +1226,12 @@ class IndexerPool:
             # unserializable args or a dead actor); roll back so load balancing
             # stays accurate.
             self._inflight[idx] -= 1
-            await self._guard_prelaunch_rejection(task_id, claim)
+            await self._guard_prelaunch_rejection(task_id, claim, fence)
             raise
-        task = asyncio.get_running_loop().create_task(self._release(idx, ref, claim=claim))
+        if fence is not None:
+            self._held_fences[task_id] = fence
+            self._start_fence_renewal()
+        task = asyncio.get_running_loop().create_task(self._release(idx, ref, claim=claim, task_id=task_id))
         # Keep a strong ref so the tracker isn't GC'd mid-flight (asyncio docs).
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
@@ -878,16 +1251,27 @@ class IndexerPool:
         settlement.add_done_callback(self._release_tasks.discard)
         await asyncio.shield(settlement)
 
-    async def _guard_prelaunch_rejection(self, task_id: str, claim: dict[str, str] | None) -> None:
-        cleanup = asyncio.create_task(self._finish_prelaunch_rejection(task_id, claim))
+    async def _guard_prelaunch_rejection(
+        self,
+        task_id: str,
+        claim: dict[str, str] | None,
+        fence: tuple[str, str, str] | None = None,
+    ) -> None:
+        cleanup = asyncio.create_task(self._finish_prelaunch_rejection(task_id, claim, fence))
         self._release_tasks.add(cleanup)
         cleanup.add_done_callback(self._release_tasks.discard)
         await asyncio.shield(cleanup)
 
-    async def _finish_prelaunch_rejection(self, task_id: str, claim: dict[str, str] | None) -> None:
+    async def _finish_prelaunch_rejection(
+        self,
+        task_id: str,
+        claim: dict[str, str] | None,
+        fence: tuple[str, str, str] | None = None,
+    ) -> None:
         try:
             await self._finish_rejected_submission(task_id)
         finally:
+            await self._release_file_fence(fence)
             await self._release_content_claim(claim)
 
     async def _cancel_worker_and_wait(self, task_id: str, ref: Any) -> None:
@@ -947,7 +1331,14 @@ class IndexerPool:
             self._task_state_manager = ray.get_actor("TaskStateManager", namespace=self._namespace)
         return self._task_state_manager
 
-    async def _release(self, idx: int, ref: Any, *, claim: dict[str, str] | None = None) -> None:
+    async def _release(
+        self,
+        idx: int,
+        ref: Any,
+        *,
+        claim: dict[str, str] | None = None,
+        task_id: str | None = None,
+    ) -> None:
         renewal_task = None
         if claim is not None:
             renewal_task = asyncio.create_task(self._keep_content_claim_alive(**claim))
@@ -958,6 +1349,7 @@ class IndexerPool:
             if renewal_task is not None:
                 renewal_task.cancel()
                 await asyncio.gather(renewal_task, return_exceptions=True)
+            await self._release_file_fence(self._held_fences.pop(task_id, None) if task_id else None)
             if claim is not None:
                 await self._release_content_claim(claim)
             self._inflight[idx] -= 1
@@ -976,7 +1368,53 @@ class IndexerPool:
                 error=str(exc),
             )
 
+    async def _release_file_fence(self, fence: tuple[str, str, str] | None) -> None:
+        if fence is None:
+            return
+        partition, file_id, holder_id = fence
+        try:
+            store = await self._catalog_claim_store()
+            await store.file_fence_repo.release(partition=partition, file_id=file_id, holder_id=holder_id)
+        except Exception as exc:  # noqa: BLE001 - the lease expires on its own
+            from core.utils.logging import get_logger
+
+            get_logger().bind(file_id=file_id, partition=partition).warning(
+                "Failed to release the settled task's file fence; it expires on its own.",
+                error=str(exc),
+            )
+
+    def _start_fence_renewal(self) -> None:
+        if self._fence_renewal is None or self._fence_renewal.done():
+            # A round before any renewal can fail: the series is scraped at 0 first.
+            start_file_fence_series()
+            self._fence_renewal = asyncio.create_task(self._keep_file_fences_alive())
+
+    async def _keep_file_fences_alive(self) -> None:
+        """Renew every fence of an unsettled task, in one statement per round.
+
+        Stops once no task holds a fence; the next fenced submission starts it
+        again. A fence a delete took over is simply no longer renewed.
+        """
+        while self._held_fences:
+            await asyncio.sleep(FILE_FENCE_RENEW_INTERVAL_SECONDS)
+            fences = list(self._held_fences.values())
+            if not fences:
+                return
+            try:
+                store = await self._catalog_claim_store()
+                await store.file_fence_repo.renew_all(fences, ttl_seconds=FILE_FENCE_TTL_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - renewal retries until the tasks settle
+                record_file_fence_renewal_failure(holder_kind=FileFenceKind.INDEX.value)
+                from core.utils.logging import get_logger
+
+                get_logger().warning("Failed to renew file fences; retrying.", fences=len(fences), error=str(exc))
+
     async def _claim_document_repo(self) -> Any:
+        return (await self._catalog_claim_store()).document_repo
+
+    async def _catalog_claim_store(self) -> Any:
         if self._claim_store is None:
             async with self._claim_store_lock:
                 if self._claim_store is None:
@@ -987,7 +1425,7 @@ class IndexerPool:
                     store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
                     await store.initialize()
                     self._claim_store = store
-        return self._claim_store.document_repo
+        return self._claim_store
 
     async def _keep_content_claim_alive(
         self,
@@ -1370,16 +1808,17 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
     (URL, model, or any ``extra`` such as the api_key) changes, so an edit yields
     a fresh client after the registry reloads. The superseded client is dropped
     from the cache but not explicitly closed — acceptable since endpoint edits
-    are rare and the actor reclaims it on exit. Every contextualizer shares the
-    cluster-wide ``llmSemaphore`` so contextualization LLM calls obey the same
-    global concurrency limit as query-time calls.
+    are rare and the actor reclaims it on exit. Every contextualizer takes its
+    permits from the indexing LLM budget (``llm_indexing_permits``): with Ray,
+    the cluster-wide ``llmSemaphore`` that query-time map-reduce shares;
+    without, the limiter's ``llm_indexing``.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.contextualize import ChunkContextualizer
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.distributed_semaphore import DistributedSemaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1414,13 +1853,11 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 # leave it half-initialised (which would later raise a stray
                 # KeyError on the missing key, misread as an unresolvable LLM).
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "chunk_contextualizer")
-                # Built from ``cfg``: runtime.get_llm_semaphore() would read the
-                # global config instead of the one this factory was given.
-                llm_semaphore = DistributedSemaphore(
-                    name="llmSemaphore", max_concurrent_ops=cfg.semaphore.llm_semaphore
-                )
+                # Built from ``cfg``: with Ray, the semaphore is created with
+                # this factory's limit, not the global config's.
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1438,7 +1875,7 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 shared["system_prompt"],
                 timeout_seconds=cfg.chunker.contextualization_timeout,
                 batch_size=cfg.chunker.max_concurrent_contextualization,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, contextualizer)
             return contextualizer
@@ -1453,13 +1890,15 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
     DB-hydrated ``cfg.models.llm`` registry, global fallback for ``default``,
     a ``KeyError`` on an unresolvable name (skipped by the pipeline), a
     one-entry-per-name client cache replaced on endpoint change, and a lazily
-    loaded prompt.
+    loaded prompt. Every tagger takes its permits from the indexing LLM budget,
+    like the contextualizers, so topic tagging counts against the same limit.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.topic_tags import TopicTagger
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1485,7 +1924,12 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
             if entry is not None and entry[0] == identity:
                 return entry[1]
             if "system_prompt" not in shared:
-                shared["system_prompt"] = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "topic_tagger")
+                # Both built before publishing to `shared`, as in
+                # _build_contextualizer_factory.
+                system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "topic_tagger")
+                llm_permit = llm_indexing_permits(cfg)
+                shared["system_prompt"] = system_prompt
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1498,7 +1942,12 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 ),
                 name,
             )
-            tagger = TopicTagger(llm, shared["system_prompt"], timeout_seconds=model_cfg.timeout)
+            tagger = TopicTagger(
+                llm,
+                shared["system_prompt"],
+                timeout_seconds=model_cfg.timeout,
+                llm_permit=shared["llm_permit"],
+            )
             cache[name] = (identity, tagger)
             return tagger
 

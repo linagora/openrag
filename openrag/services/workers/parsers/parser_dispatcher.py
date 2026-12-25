@@ -16,30 +16,30 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal, get_args
 
+from core.config.indexing_backend import uses_ray
 from core.config.model_endpoints import ModelEndpointConfig
 from core.indexing.parsers.document_parser import DocumentParser
+from core.indexing.parsers.progress import report_parser_substage
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.observability.ray_metrics import record_parse_completion, seed_parse_watchdog
+from core.utils.exceptions import PdfLoaderNeedsRayError
 from core.utils.logging import get_logger
+from services.workers.parsers.routing import _PDF_BACKENDS, _configured_pdf_backend
+from services.workers.parsers.routing import lane_for as lane_for
 
 logger = get_logger()
 
 TranscriptionPromptResolver = Callable[[], Awaitable[str | None]]
 TranscriptionEndpointResolver = Callable[[], ModelEndpointConfig | None | Awaitable[ModelEndpointConfig | None]]
+PdfEngines = Literal["ray", "local", "none"]
+_PDF_ENGINES: frozenset[str] = frozenset(get_args(PdfEngines))
 
-# Translate the legacy ``file_loaders`` class-name values into new registry
-# backend names. Every pooled backend self-provisions its Ray pool on first
-# use, so the dispatcher can resolve to any of them.
-_PDF_BACKENDS: dict[str, str] = {
-    "MarkerLoader": "marker",
-    "DoclingLoader": "docling",
-    "PyMuPDFLoader": "pymupdf",
-    "DotsOCRLoader": "pdf_client",
-    "OpenAILoader": "pdf_client",
-}
+# The PDF backends that need an engine (``PdfEngines``), with the loader that selects each.
+_ENGINE_BACKENDS: dict[str, str] = {"marker": "MarkerLoader", "docling": "DoclingLoader"}
+
 _AUDIO_BACKENDS: dict[str, str] = {
     "LocalWhisperLoader": "local_whisper",
     "OpenAIAudioLoader": "audio_client",
@@ -59,8 +59,13 @@ _EML_ATTACHMENT_TYPES: dict[str, DocumentType] = {
     "htm": DocumentType.HTML,
     "eml": DocumentType.EML,
     "docx": DocumentType.DOCX,
+    "xls": DocumentType.XLS,
+    "xlsx": DocumentType.XLSX,
+    "xlsm": DocumentType.XLSX,
     "doc": DocumentType.DOC,
     "pptx": DocumentType.PPTX,
+    "odt": DocumentType.ODT,
+    "odp": DocumentType.ODP,
     "pdf": DocumentType.PDF,
     "png": DocumentType.IMAGE,
     "jpg": DocumentType.IMAGE,
@@ -89,11 +94,15 @@ class ParserDispatcher(DocumentParser):
         *,
         transcription_prompt_resolver: TranscriptionPromptResolver | None = None,
         transcription_endpoint_resolver: TranscriptionEndpointResolver | None = None,
+        pdf_engines: PdfEngines = "ray",
     ) -> None:
+        if pdf_engines not in _PDF_ENGINES:
+            raise ValueError(f"Unknown pdf_engines {pdf_engines!r}; expected one of {sorted(_PDF_ENGINES)}")
         self._config = config
         self._transcription_prompt_resolver = transcription_prompt_resolver
         self._transcription_endpoint_resolver = transcription_endpoint_resolver
         self._by_name: dict[str, DocumentParser] = {}
+        self._pdf_engines = pdf_engines
 
     def supported_types(self) -> list[str]:
         return [doc_type.value for doc_type in DocumentType]
@@ -117,7 +126,15 @@ class ParserDispatcher(DocumentParser):
         use in this process is seeded once beforehand, so a pool that never
         completes a parse still has a stamp to age from.
         """
-        seed_parse_watchdog(backend)
+        if not self._has_no_engine(backend):
+            seed_parse_watchdog(backend)
+        labels = {
+            "pymupdf": "Reading PDF with PyMuPDF",
+            "pdf_client": "Parsing PDF with the configured service",
+            "local_whisper": "Transcribing audio locally",
+            "audio_client": "Transcribing audio with the configured service",
+        }
+        report_parser_substage("parse.backend", labels.get(backend, f"Parsing with {backend}"))
         processed = await self._get(backend).parse(document)
         record_parse_completion(backend)
         return processed
@@ -155,13 +172,7 @@ class ParserDispatcher(DocumentParser):
         return content_type.value
 
     def _resolve_pdf_backend(self) -> str:
-        configured = self._config.loader.file_loaders.pdf
-        backend = _PDF_BACKENDS.get(configured)
-        if backend is None:
-            raise ValueError(
-                f"Unsupported PDF loader configuration {configured!r}; expected one of {sorted(_PDF_BACKENDS)}"
-            )
-        return backend
+        return _configured_pdf_backend(self._config)
 
     def _resolve_audio_backend(self, ext: str) -> str:
         configured = _configured_audio_loader(self._config, ext)
@@ -181,7 +192,12 @@ class ParserDispatcher(DocumentParser):
             self._by_name[name] = parser
         return parser
 
+    def _has_no_engine(self, name: str) -> bool:
+        return self._pdf_engines == "none" and name in _ENGINE_BACKENDS
+
     def _build(self, name: str) -> DocumentParser:
+        if self._has_no_engine(name):
+            return _NoEngineParser(_ENGINE_BACKENDS[name])
         logger.debug(f"Building parser backend: {name}")
         builder = _BUILDERS.get(name)
         if builder is not None:
@@ -207,14 +223,27 @@ class ParserDispatcher(DocumentParser):
         return _create("core.indexing.parsers.eml_parser", "eml", attachment_parsers=attachment_parsers)
 
     def _build_marker(self) -> DocumentParser:
-        from services.workers.parsers.marker_workers import MarkerLoader
+        from services.workers.parsers.marker_workers import MarkerLoader, RayMarkerConversion
 
-        return _create("core.indexing.parsers.pdf.marker", "marker", pool=MarkerLoader())
+        if self._pdf_engines == "local":
+            from services.workers.parsers.marker_engine import local_marker_engine
+
+            conversion = local_marker_engine(self._config)
+        else:
+            conversion = RayMarkerConversion()
+        return _create("core.indexing.parsers.pdf.marker", "marker", pool=MarkerLoader(conversion))
 
     def _build_docling(self) -> DocumentParser:
-        from services.workers.parsers.docling_workers import DoclingLoader
+        from services.workers.parsers.docling_workers import DoclingLoader, RayDoclingConversion
 
-        return _create("core.indexing.parsers.pdf.docling", "docling", pool=DoclingLoader())
+        if self._pdf_engines == "local":
+            from services.workers.parsers.docling_engine import local_docling_engine
+
+            conversion = local_docling_engine(self._config)
+        else:
+            conversion = RayDoclingConversion()
+        loader = DoclingLoader(conversion, memory_limit_mb=self._config.loader.docling_parse_memory_limit_mb)
+        return _create("core.indexing.parsers.pdf.docling", "docling", pool=loader)
 
     def _build_local_whisper(self) -> DocumentParser:
         from services.workers.parsers.whisper_workers import LocalWhisperLoader
@@ -240,7 +269,11 @@ class ParserDispatcher(DocumentParser):
 
         tcfg = self._config.loader.transcriber
         language_detector = None
-        if tcfg.use_whisper_lang_detector:
+        # The detector is a Ray actor. Without Ray, the language is the one set
+        # on the speech-to-text endpoint, or the endpoint detects it. A queue
+        # worker builds its parsers with local engines: it has no Ray, whatever
+        # INDEXING_BACKEND its environment says.
+        if tcfg.use_whisper_lang_detector and uses_ray(self._config) and self._pdf_engines == "ray":
             from services.workers.parsers.whisper_workers import detect_language_via_actor
 
             async def language_detector(path):  # noqa: E731 - small adapter to the (path) -> str|None contract
@@ -279,6 +312,23 @@ def configure_pymupdf_pool(config) -> None:
             max_tasks_per_child=loader.pymupdf_max_tasks_per_child,
         )
     )
+
+
+class _NoEngineParser(DocumentParser):
+    """Stands for Marker or Docling in a process with no engine to convert on.
+
+    Refuses when it is asked to parse, not when it is built: an email's
+    attachment parsers are built before anyone knows if it holds a PDF.
+    """
+
+    def __init__(self, loader: str) -> None:
+        self._loader = loader
+
+    def supported_types(self) -> list[str]:
+        return [DocumentType.PDF.value]
+
+    async def parse(self, document: Document) -> ProcessedDocument:
+        raise PdfLoaderNeedsRayError(self._loader)
 
 
 class _PdfStrategyParser(DocumentParser):
@@ -325,6 +375,14 @@ _BUILDERS: dict[str, Any] = {
         batch_size=d._config.loader.csv_batch_size,
         delimiter=d._config.loader.csv_delimiter,
     ),
+    "xls": lambda d: _create("core.indexing.parsers.tabular.xls_parser", "xls"),
+    "xlsx": lambda d: _create(
+        "core.indexing.parsers.tabular.xlsx_parser",
+        "xlsx",
+        batch_size=d._config.loader.xlsx_batch_size,
+        limits=d._config.loader.xlsx_limits,
+        charts=d._config.loader.xlsx_charts,
+    ),
 }
 
 
@@ -362,12 +420,20 @@ def build_parser_dispatcher(
     *,
     transcription_prompt_resolver: TranscriptionPromptResolver | None = None,
     transcription_endpoint_resolver: TranscriptionEndpointResolver | None = None,
+    pdf_engines: PdfEngines = "ray",
 ) -> ParserDispatcher:
-    """Build the content-type dispatcher over the new parser stack."""
+    """Build the content-type dispatcher over the new parser stack.
+
+    ``pdf_engines`` is where Marker and Docling convert: on the Ray pools
+    (``"ray"``), in this process (``"local"``), or nowhere (``"none"``: a PDF
+    they would read is refused). The process decides, not a setting: an indexer
+    actor converts on the pools, a queue worker in this process.
+    """
     return ParserDispatcher(
         config,
         transcription_prompt_resolver=transcription_prompt_resolver,
         transcription_endpoint_resolver=transcription_endpoint_resolver,
+        pdf_engines=pdf_engines,
     )
 
 

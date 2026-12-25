@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 
+import httpx
 import pytest
 from core.utils.source_filtering import (
     _min_sources_tag_buffer_size,
@@ -231,20 +232,158 @@ class TestExtractAndStripSourcesBlock:
     @pytest.mark.parametrize(
         "text",
         [
-            pytest.param("*" * 20_000, id="marks"),
-            pytest.param("*_`" * 7_000 + "x", id="mixed-marks"),
-            pytest.param("[" + "*" * 20_000 + "x", id="bracket-marks"),
-            pytest.param("Sources: none" + "*" * 20_000 + "x", id="none-marks"),
-            pytest.param("Sources: 1" + "*" * 20_000 + "x", id="number-marks"),
-            pytest.param("Sources:" + "\n" * 20_000 + "x", id="label-newlines"),
-            pytest.param("[Sources: " + "**1**, " * 4_000 + "x", id="emphasized-numbers"),
+            pytest.param("The team has the following.\nTotal resources: 3", id="resources-en"),
+            pytest.param("Voici le bilan.\nRessources : 2", id="ressources-fr"),
+            pytest.param("Allocated Resources: 12", id="allocated-resources"),
+            pytest.param("Open resources: 5 available.", id="open-resources-inline"),
+            pytest.param("datasources: 4", id="datasources"),
+            pytest.param("Set it in the config:\nmax_sources: 5", id="snake-max-sources"),
+            pytest.param("Use `num_sources: 3`", id="snake-num-sources"),
+        ],
+    )
+    def test_sources_inside_another_word_is_not_a_tag(self, text):
+        """'sources' or 'source' that is part of a longer word must not be parsed as a citation tag."""
+        clean, citations = extract_and_strip_sources_block(text)
+        assert clean == text
+        assert citations is None
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("*" * 100_000, id="marks"),
+            pytest.param("*_`" * 33_000 + "x", id="mixed-marks"),
+            pytest.param("[" + "*" * 100_000 + "x", id="bracket-marks"),
+            pytest.param("Sources: none" + "*" * 100_000 + "x", id="none-marks"),
+            pytest.param("Sources: 1" + " " * 100_000 + "x", id="no-break-spaces"),
+            pytest.param("Sources: 1" + "*" * 100_000 + "x", id="number-marks"),
+            pytest.param("Sources:" + "\n" * 100_000 + "x", id="label-newlines"),
+            pytest.param("[Sources: " + "**1**, " * 20_000 + "x", id="emphasized-numbers"),
+            pytest.param(" " * 100_000 + "x", id="spaces"),
+            pytest.param("\t" * 100_000 + "x", id="tabs"),
+            pytest.param(" \t" * 50_000 + "[Source 1x", id="blanks-before-marker"),
+            pytest.param("[Sources: 1]" * 4_000, id="chained-tags"),
         ],
     )
     def test_long_runs_of_marks_are_linear(self, text):
-        """Neighbouring runs that share characters made a failed search quadratic (seconds at this size)."""
+        """Neighbouring runs that share characters made a failed search quadratic: seconds at this size."""
         start = time.perf_counter()
         extract_and_strip_sources_block(text)
         assert time.perf_counter() - start < 1.0
+
+    @pytest.mark.parametrize(
+        ("text", "expected_clean", "expected_citations"),
+        [
+            ("Paris is in France. [Sources: 1, 3][Source 1]", "Paris is in France.", {1, 3}),
+            ("`[Sources: none]`[Sources: 1, 3]`[Sources: none]`", "", {1, 3}),
+            ("[Sources: 1, 3]`[Sources: none]``", "", {1, 3}),
+            ("[Sources: 1, 3][Source 1][Source 1][Source 1]", "", {1, 3}),
+            # A no-break space ends the line like any other: the final rstrip()
+            # used to expose this tag, left in the answer.
+            ("Paris. [Sources: 1]\u00a0[Sources: ][Source 2", "Paris.", {1, 2}),
+        ],
+    )
+    def test_tag_exposed_by_stripping_another_is_stripped(self, text, expected_clean, expected_citations):
+        """Removing a marker or [Sources: none] puts the tag before it at the end of its line."""
+        clean, citations = extract_and_strip_sources_block(text)
+        assert (clean, citations) == (expected_clean, expected_citations)
+        assert extract_and_strip_sources_block(clean)[0] == clean
+
+    @pytest.mark.parametrize(
+        ("text", "expected_citations"),
+        [
+            # Stripping the last tag leaves `[Source 1` at the end, which is
+            # stripped too: its number used to be dropped unread ({2}).
+            ("Answer [Source 1[Source 2]", {1, 2}),
+            # Same, after an empty tag: the answer used to report no citation
+            # at all (None), so every source was kept.
+            ("Answer [Source 1[Sources: ]", {1}),
+        ],
+    )
+    def test_a_tag_exposed_by_stripping_counts_its_citations(self, text, expected_citations):
+        assert extract_and_strip_sources_block(text) == ("Answer", expected_citations)
+
+    @pytest.mark.parametrize(
+        ("text", "expected_clean", "expected_citations"),
+        [
+            ("Nombre de sources : 3 [Source 2]", "Nombre de sources : 3", {2}),
+            (
+                "The study draws on two open sources: 4 [Source 1]\n\n[Sources: 1]",
+                "The study draws on two open sources: 4",
+                {1},
+            ),
+            ("Selon nos sources : 2 [Source 1].\n\nSuite.", "Selon nos sources : 2.\n\nSuite.", {1}),
+            ("Il n'y a sources : none [Source 1]", "Il n'y a sources : none", {1}),
+            ("Answer. Sources: 1, 2 [Source 3]", "Answer. Sources: 1, 2", {3}),
+            # Marks and lines of their own are no proof of a tag: answers have them too.
+            ("**Nombre de sources :** 3 [Source 1]\n\n[Sources: 1]", "**Nombre de sources :** 3", {1}),
+            ("The dataset has `sources`: 5 [Source 2]\n\n[Sources: 2]", "The dataset has `sources`: 5", {2}),
+            ("Total _sources_: 12 [Source 1]", "Total _sources_: 12", {1}),
+            ("Réponse courte.\nSources : 2 [Source 1]", "Réponse courte.\nSources : 2", {1}),
+            ("Sources : 3. [Source 1]", "Sources : 3.", {1}),
+            ("sources: 4. [Source 2]\nParis.\n\n[Sources: 2]", "sources: 4.\nParis.", {2}),
+            ("Answer.\n\n**Sources:** 1, 2 [Source 3]", "Answer.\n\n**Sources:** 1, 2", {3}),
+            ("Answer.\nSources: none [Source 1]", "Answer.\nSources: none", {1}),
+        ],
+    )
+    def test_prose_a_removed_marker_leaves_at_the_line_end_is_kept(self, text, expected_clean, expected_citations):
+        """Without a bracket, "sources: 3" is the answer's words, not a tag."""
+        assert extract_and_strip_sources_block(text) == (expected_clean, expected_citations)
+
+    @pytest.mark.parametrize(
+        ("text", "expected_clean", "expected_citations"),
+        [
+            ("Answer. [Sources: 1, 3] [Source 1]", "Answer.", {1, 3}),
+            ("Answer.\n**[Sources: 1, 3]** [Source 1]", "Answer.", {1, 3}),
+            ("Answer.\n[Sources: none] [Source 1]", "Answer.", {1}),
+        ],
+    )
+    def test_a_bracketed_tag_a_marker_exposes_is_a_tag(self, text, expected_clean, expected_citations):
+        assert extract_and_strip_sources_block(text) == (expected_clean, expected_citations)
+
+    def test_label_already_ending_its_line_is_still_read_as_a_tag(self):
+        """Only a label a removed marker exposes needs more proof; models do write this one."""
+        assert extract_and_strip_sources_block("Answer. Sources: 1, 3") == ("Answer.", {1, 3})
+
+    def test_chain_longer_than_the_round_cap_keeps_its_first_tags(self):
+        """Each round strips the last tag of a chain; the cap bounds the work, not the result's tidiness."""
+        clean, citations = extract_and_strip_sources_block("Answer [Sources: 1]" + "[Sources: 2]" * 10)
+        assert clean == "Answer [Sources: 1]" + "[Sources: 2]" * 6
+        assert citations == {2}
+
+    @pytest.mark.parametrize(
+        ("tag", "expected"),
+        [
+            pytest.param("[Sources: " + "1" * 5_000 + "]", [], id="only-overlong"),
+            pytest.param("[Sources: 2, " + "9" * 5_000 + "]", [{"file": "b.pdf"}], id="overlong-beside-valid"),
+            pytest.param("[Sources: " + "0" * 5_000 + "3]", [{"file": "c.pdf"}], id="leading-zeros"),
+            # \d and int() take any Unicode digit, so its zeros lead the number too.
+            pytest.param("[Sources: " + "٠" * 10 + "٣]", [{"file": "c.pdf"}], id="arabic-indic-zeros"),
+            pytest.param("[Sources: " + "０" * 5_000 + "３]", [{"file": "c.pdf"}], id="fullwidth-zeros"),
+        ],
+    )
+    def test_number_too_long_to_be_an_index_cites_no_source(self, tag, expected):
+        """int() refuses over 4,300 digits: such a number used to fail the request."""
+        clean, citations = extract_and_strip_sources_block("Answer\n" + tag)
+        assert clean == "Answer"
+        assert citations is not None
+        assert (
+            filter_sources_by_citations([{"file": "a.pdf"}, {"file": "b.pdf"}, {"file": "c.pdf"}], citations)
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        ("number", "index"),
+        [
+            pytest.param("9" * 9, 999_999_999, id="nine-digits-is-an-index"),
+            pytest.param("1" + "0" * 9, 0, id="ten-digits-is-not"),
+            pytest.param("0" * 20 + "9" * 9, 999_999_999, id="leading-zeros-do-not-count"),
+            pytest.param("000", 0, id="only-zeros"),
+            pytest.param("１２", 12, id="fullwidth"),
+        ],
+    )
+    def test_a_citation_keeps_up_to_nine_significant_digits(self, number, index):
+        _, citations = extract_and_strip_sources_block(f"Answer\n[Sources: {number}]")
+        assert citations == {index}
 
     def test_sources_numbers_case_insensitive(self):
         text = "Answer text\n[sources: 1, 3]"
@@ -919,6 +1058,226 @@ class TestStreamClosedWithoutDone:
             logger.remove(sink_id)
         assert not any("Answer truncated" in r for r in records)
 
+    async def _logged(self, stream, message: str, **kwargs) -> list[tuple[str, str | None]]:
+        """(level, exception type) of each record from WARNING up whose message contains ``message``."""
+        from loguru import logger
+
+        records: list[tuple[str, str | None]] = []
+        sink_id = logger.add(
+            lambda m: records.append(
+                (m.record["level"].name, m.record["exception"] and m.record["exception"].type.__name__)
+            ),
+            level="WARNING",
+            filter=lambda r: message in r["message"],
+        )
+        try:
+            await _collect(stream_with_source_filtering(stream, self.SOURCES, "test-model", **kwargs))
+        finally:
+            logger.remove(sink_id)
+        return records
+
+    @pytest.mark.asyncio
+    async def test_truncation_level_follows_the_cause(self):
+        # An exception after the first chunk means the provider or the transport
+        # failed, and the record keeps its type and traceback. A stream that just
+        # ends without [DONE] raised nothing, so it stays a warning.
+        from core.utils.exceptions import InferenceConnectionError, InferenceTimeoutError
+
+        dropped = _stream_then_raise([_make_chunk("Partial answer.")], RuntimeError(""))
+        assert await self._logged(dropped, "Answer truncated") == [("ERROR", "RuntimeError")]
+
+        closed = _fake_stream([_make_chunk("Partial answer."), _make_finish()])
+        assert await self._logged(closed, "Answer truncated") == [("WARNING", None)]
+
+        # The answer was complete: only the [DONE] after its finish_reason was lost.
+        reset = httpx.ReadError("connection reset")
+        complete = _stream_then_raise([_make_chunk("Whole answer."), _make_finish()], reset)
+        assert await self._logged(complete, "Answer truncated") == [("WARNING", "ReadError")]
+        # An exception nothing says is the upstream's is a bug of OpenRag's own.
+        complete = _stream_then_raise([_make_chunk("Whole answer."), _make_finish()], RuntimeError("bug"))
+        assert await self._logged(complete, "Answer truncated") == [("ERROR", "RuntimeError")]
+
+        # The caller's own endpoint dropped or timed out: not OpenRag's failure,
+        # whether the client marked the exception or the filter was told.
+        for exc in (
+            InferenceConnectionError("stream broke off", caller_shaped=True),
+            InferenceTimeoutError("timed out", caller_shaped=True),
+        ):
+            theirs = _stream_then_raise([_make_chunk("Partial answer.")], exc)
+            assert await self._logged(theirs, "Answer truncated") == [("WARNING", type(exc).__name__)]
+        drop = httpx.RemoteProtocolError("peer closed connection")
+        theirs = _stream_then_raise([_make_chunk("Partial answer.")], drop)
+        assert await self._logged(theirs, "Answer truncated", caller_endpoint=True) == [
+            ("WARNING", "RemoteProtocolError")
+        ]
+        ours = _stream_then_raise([_make_chunk("Partial answer.")], drop)
+        assert await self._logged(ours, "Answer truncated") == [("ERROR", "RemoteProtocolError")]
+
+    @staticmethod
+    def _failing_once(monkeypatch, name: str, exc: Exception) -> None:
+        """Make the filter's own ``name`` raise ``exc`` the first time it runs."""
+        import core.utils.source_filtering as module
+
+        real = getattr(module, name)
+        calls = []
+
+        def failing(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise exc
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, failing)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_endpoint", [False, True])
+    async def test_a_bug_in_the_filter_stays_an_error_whoever_the_endpoint(self, monkeypatch, caller_endpoint):
+        self._failing_once(monkeypatch, "_settled_length", RuntimeError("filter bug"))
+        lines = [_make_chunk("x" * 2_000), DONE_LINE]
+        records = await self._logged(_fake_stream(lines), "Answer truncated", caller_endpoint=caller_endpoint)
+        assert records == [("ERROR", "RuntimeError")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_endpoint", [False, True])
+    async def test_a_bug_in_the_filter_after_an_error_event_is_still_logged(self, monkeypatch, caller_endpoint):
+        # The error event is logged once; the filter failing on a later event is
+        # another failure, which the first record does not hold.
+        from loguru import logger
+
+        self._failing_once(monkeypatch, "_settled_length", RuntimeError("filter bug"))
+        error = {"error": {"message": "engine died", "type": "InternalServerError", "code": 500}}
+        lines = [_make_chunk("Partial answer."), "data: " + json.dumps(error), _make_chunk("x" * 2_000), DONE_LINE]
+        records: list = []
+        sink_id = logger.add(lambda m: records.append(m.record), level="WARNING")
+        try:
+            await _collect(
+                stream_with_source_filtering(
+                    _fake_stream(lines), self.SOURCES, "test-model", caller_endpoint=caller_endpoint
+                )
+            )
+        finally:
+            logger.remove(sink_id)
+        assert [(r["level"].name, r["message"].split(":")[0]) for r in records] == [
+            ("WARNING" if caller_endpoint else "ERROR", "LLM sent an error inside the stream"),
+            ("ERROR", "Answer truncated"),
+        ]
+        assert records[1]["exception"].type is RuntimeError
+
+    @pytest.mark.asyncio
+    async def test_an_upstream_failure_after_an_error_event_is_not_logged_twice(self):
+        error = {"error": {"message": "engine died", "type": "InternalServerError", "code": 500}}
+        stream = _stream_then_raise(
+            [_make_chunk("Partial answer."), "data: " + json.dumps(error)], httpx.RemoteProtocolError("closed")
+        )
+        assert await self._logged(stream, "Answer truncated") == []
+
+    # Events that decode but whose fields the filter reads have another shape.
+    MALFORMED_EVENTS = (
+        pytest.param("data: {not json", id="not-json"),
+        pytest.param("data: " + json.dumps(["a", "list"]), id="not-an-object"),
+        pytest.param("data: " + json.dumps({"choices": "text"}), id="choices-not-a-list"),
+        pytest.param("data: " + json.dumps({"choices": ["text"]}), id="choice-not-an-object"),
+        pytest.param("data: " + json.dumps({"choices": [{"delta": None}]}), id="null-delta"),
+        pytest.param("data: " + json.dumps({"choices": [{"delta": {"content": 5}}]}), id="content-not-a-string"),
+        pytest.param("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": 1}]}), id="finish-not-a-string"),
+    )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", MALFORMED_EVENTS)
+    @pytest.mark.parametrize(("caller_endpoint", "level"), [(False, "ERROR"), (True, "WARNING")])
+    async def test_malformed_event_after_content_is_the_upstreams_failure(self, event, caller_endpoint, level):
+        lines = [_make_chunk("Partial answer."), event]
+        records = await self._logged(_fake_stream(lines), "Answer truncated", caller_endpoint=caller_endpoint)
+        assert records == [(level, "InferenceError")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", MALFORMED_EVENTS)
+    @pytest.mark.parametrize("caller_endpoint", [False, True])
+    async def test_malformed_event_before_content_is_raised_typed(self, event, caller_endpoint):
+        # The router logs it by the usual rule (ERROR, or INFO for the caller's
+        # endpoint) and sends a message that does not echo the event.
+        from core.utils.exceptions import InferenceError
+
+        with pytest.raises(InferenceError) as info:
+            await _collect(
+                stream_with_source_filtering(
+                    _fake_stream([event]), self.SOURCES, "test-model", caller_endpoint=caller_endpoint
+                )
+            )
+        assert info.value.code == "LLM_PARSING_ERROR"
+        assert info.value.status_code == 502
+        assert info.value.caller_shaped is caller_endpoint
+        assert info.value.message == "The LLM sent a malformed stream event"
+
+    @pytest.mark.asyncio
+    async def test_events_with_absent_or_null_fields_are_well_formed(self):
+        lines = [
+            "data: " + json.dumps({"choices": None, "usage": {"total_tokens": 3}}),
+            "data: " + json.dumps({"choices": [], "usage": {"total_tokens": 3}}),
+            "data: " + json.dumps({"choices": [{}]}),
+            "data: " + json.dumps({"choices": [{"delta": {"content": None}, "finish_reason": None}]}),
+            _make_chunk("Answer."),
+            _make_finish(),
+            DONE_LINE,
+        ]
+        assert await self._logged(_fake_stream(lines), "") == []
+
+    @pytest.mark.asyncio
+    async def test_error_before_any_content_is_left_to_the_caller_to_log(self):
+        # The exception is raised to the router, which logs it at its own level.
+        from core.utils.exceptions import InferenceConnectionError
+        from loguru import logger
+
+        levels: list[str] = []
+        sink_id = logger.add(lambda m: levels.append(m.record["level"].name), level="WARNING")
+        stream = _stream_then_raise([], InferenceConnectionError("Cannot reach LLM"))
+        try:
+            with pytest.raises(InferenceConnectionError):
+                await _collect(stream_with_source_filtering(stream, self.SOURCES, "test-model"))
+        finally:
+            logger.remove(sink_id)
+        assert levels == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event",
+        [
+            {"error": {"message": "engine died", "type": "BadRequestError", "code": 400}},
+            {"object": "error", "message": "engine died", "type": "BadRequestError", "param": None, "code": 400},
+        ],
+        ids=["error-object", "bare-vllm-error"],
+    )
+    async def test_error_sent_inside_the_stream_is_logged(self, event):
+        # The provider answered 200, then sent its failure as an event: nothing
+        # raises, so this is the only record of it.
+        lines = [_make_chunk("Partial answer."), "data: " + json.dumps(event), DONE_LINE]
+        assert await self._logged(_fake_stream(lines), "error inside the stream") == [("ERROR", None)]
+        # The caller's own endpoint failing is theirs.
+        records = await self._logged(_fake_stream(lines), "error inside the stream", caller_endpoint=True)
+        assert records == [("WARNING", None)]
+
+        clean = _fake_stream([_make_chunk("Answer."), _make_finish(), DONE_LINE])
+        assert await self._logged(clean, "error inside the stream") == []
+
+    @pytest.mark.asyncio
+    async def test_error_events_log_once_bounded_and_without_a_second_truncation_line(self):
+        from loguru import logger
+
+        huge = {"error": {"message": "x" * 200_000, "type": "InternalServerError", "code": 500}}
+        # Repeated, then the stream ends without [DONE].
+        lines = [_make_chunk("Partial answer.")] + ["data: " + json.dumps(huge)] * 3
+        records: list = []
+        sink_id = logger.add(lambda m: records.append(m.record), level="WARNING")
+        try:
+            result = await _collect(stream_with_source_filtering(_fake_stream(lines), self.SOURCES, "test-model"))
+        finally:
+            logger.remove(sink_id)
+
+        assert [(r["level"].name, r["message"]) for r in records] == [("ERROR", "LLM sent an error inside the stream")]
+        assert len(records[0]["extra"]["event"]) <= 500
+        # The client is still told the answer was cut off.
+        assert _parse_finish_extra(result).get("truncated") is True
+
 
 def _parse_finish_extra(sse_lines: list[str]) -> dict:
     for line in reversed(sse_lines):
@@ -1021,3 +1380,121 @@ class TestStreamWithManySources:
         assert content.startswith("This is the answer body.")
         assert content.endswith("This is the answer body.")
         assert _parse_finish_sources(result) == sources
+
+
+def _content_deltas(sse_lines: list[str]) -> list[str]:
+    deltas = []
+    for line in sse_lines:
+        if line.startswith("data: {"):
+            content = json.loads(line[len("data: ") :])["choices"][0]["delta"].get("content")
+            if content:
+                deltas.append(content)
+    return deltas
+
+
+def _chunked(text: str, size: int) -> list[str]:
+    return [_make_chunk(text[i : i + size]) for i in range(0, len(text), size)] + [_make_finish(), DONE_LINE]
+
+
+class TestStreamOfLongAnswers:
+    """Answers several times the lookahead long, where only the end of the answer is re-stripped."""
+
+    SOURCES = [{"file": "a.pdf"}, {"file": "b.pdf"}, {"file": "c.pdf"}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("Paris is the capital of France. " * 625, id="prose"),
+            # No character outside a tag's alphabet, so there is nowhere to cut:
+            # the tail is only re-stripped as it grows.
+            pytest.param("sources none " * 1_540, id="nowhere-to-cut"),
+        ],
+    )
+    async def test_streaming_a_long_answer_is_linear(self, body):
+        """Re-stripping the whole answer at every delta took about 14 s at this size."""
+        start = time.perf_counter()
+        result = await _collect(stream_with_source_filtering(_fake_stream(_chunked(body, 4)), self.SOURCES, "m"))
+        assert time.perf_counter() - start < 3.0
+        assert _collect_content(result) == body.rstrip()
+
+    @pytest.mark.asyncio
+    async def test_long_answer_without_the_citation_protocol_is_streamed_as_is(self):
+        answer = "Paris is the capital [Source 1]. " * 60 + "[Sources: 1]"
+        result = await _collect(
+            stream_with_source_filtering(
+                _fake_stream(_chunked(answer, 7)), self.SOURCES, "m", citation_protocol_active=False
+            )
+        )
+        assert _collect_content(result) == answer
+        assert _parse_finish_sources(result) == self.SOURCES
+
+    @pytest.mark.asyncio
+    async def test_long_answer_matches_non_streaming_strip(self):
+        answer = "Paris is the capital [Source 1]. Lyon is the third city [Source 2].\n" * 60 + "[Sources: 1, 2]"
+        result = await _collect(stream_with_source_filtering(_fake_stream(_chunked(answer, 7)), self.SOURCES, "m"))
+        assert _collect_content(result) == extract_and_strip_sources_block(answer)[0]
+        assert _parse_finish_sources(result) == self.SOURCES[:2]
+
+    @pytest.mark.asyncio
+    async def test_tag_exposed_by_a_marker_is_stripped_from_the_stream(self):
+        answer = "The answer, at length. " * 40 + "[Sources: 1, 3][Source 1]"
+        result = await _collect(stream_with_source_filtering(_fake_stream(_chunked(answer, 4)), self.SOURCES, "m"))
+        assert _collect_content(result) == ("The answer, at length. " * 40).rstrip()
+        assert _parse_finish_sources(result) == [self.SOURCES[0], self.SOURCES[2]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "chunk_size", "buffer_size"),
+        [
+            # The end of the text, stripped on its own to measure what is settled,
+            # must read the label as the whole answer does.
+            pytest.param("x sources: 4 [Sources: none]\n" + "abcd " * 8, 2, 10, id="settled-fragment"),
+            # Same for the tail once its head is folded away.
+            pytest.param("x" * 50 + " x sources : 3 [Source 2]\nabc", 7, 1, id="folded-tail"),
+            pytest.param("sources : 3 [Source 2]\n" + "m" * 12, 3, 1, id="first-line"),
+            # A cut before text not yet emitted would lose that text.
+            pytest.param("sources ,:x**[Source 1]: 3", 5, 5, id="cut-before-unemitted-text"),
+            # IGNORECASE reads "ſ" as "s", so it can be part of a tag: no cut after it.
+            pytest.param("Paris. [ſource 1]", 1, 1, id="long-s"),
+        ],
+    )
+    async def test_stream_tells_prose_from_a_tag_as_the_batch_does(self, answer, chunk_size, buffer_size):
+        result = await _collect(
+            stream_with_source_filtering(_fake_stream(_chunked(answer, chunk_size)), self.SOURCES, "m", buffer_size)
+        )
+        assert _collect_content(result) == extract_and_strip_sources_block(answer)[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("Москва — столица России. " * 200, id="cyrillic"),
+            pytest.param("北京是中国的首都。" * 500, id="cjk"),
+            pytest.param("القاهرة هي عاصمة مصر. " * 200, id="arabic"),
+        ],
+    )
+    async def test_answer_in_another_script_streams_incrementally(self, body):
+        """Without an ASCII letter to cut at, the answer used to arrive in bursts of an eighth of its length."""
+        result = await _collect(stream_with_source_filtering(_fake_stream(_chunked(body, 5)), self.SOURCES, "m"))
+        deltas = _content_deltas(result)
+        assert "".join(deltas) == body.rstrip()
+        # Every delta before the final flush carries about one upstream chunk.
+        assert max(len(delta) for delta in deltas[:-1]) <= 10
+
+
+@pytest.mark.asyncio
+async def test_blank_run_taken_by_a_later_marker_is_not_emitted():
+    """An inline marker is stripped with the blanks before it, so they wait until the marker is settled."""
+    lines = [_make_chunk(" " * 72), _make_chunk("[Source 1, "), _make_chunk("3]See above."), _make_finish(), DONE_LINE]
+    result = await _collect(stream_with_source_filtering(_fake_stream(lines), [{"file": "a.pdf"}] * 3, "m"))
+    assert _collect_content(result) == "See above."
+
+
+@pytest.mark.asyncio
+async def test_stream_with_a_number_too_long_to_be_an_index_cites_no_source():
+    """The streamed answer and its finish chunk survive a citation int() refuses to read."""
+    lines = [_make_chunk("The answer."), _make_chunk("\n[Sources: 1, " + "7" * 5_000 + "]"), _make_finish(), DONE_LINE]
+    result = await _collect(stream_with_source_filtering(_fake_stream(lines), [{"file": "a.pdf"}], "test-model"))
+    assert _collect_content(result) == "The answer."
+    assert _parse_finish_sources(result) == [{"file": "a.pdf"}]

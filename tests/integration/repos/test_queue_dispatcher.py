@@ -1,0 +1,1142 @@
+"""Queue admission, file operations and task reads against PostgreSQL without actors."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from core.models.catalog import FileFenceKind
+from core.utils.exceptions import (
+    ConflictError,
+    PostgresUnavailableError,
+    VDBUnavailableError,
+    indexing_worker_may_be_running,
+)
+from core.utils.failure_kind import classify_failure
+from cryptography.fernet import Fernet
+from services.orchestrators.job_service import JobService
+from services.workers.queue_dispatcher import QueueDispatcher
+
+from .test_file_quota_reservations import _create_user, _file_count, _reservations
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
+PARTITION = "dispatch"
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def queue(postgres_store):
+    store = postgres_store
+    await store.partition_repo.create_partition(PARTITION)
+    user = await _create_user(store, file_quota=5)
+    vectors = AsyncMock()
+    vectors.collection_exists.return_value = True
+    dispatcher = QueueDispatcher(
+        job_repo=store.job_repo,
+        partition_repo=store.partition_repo,
+        document_repo=store.document_repo,
+        workspace_repo=store.workspace_repo,
+        file_fence_repo=store.file_fence_repo,
+        vector_store=vectors,
+        collection="default",
+        settings=SimpleNamespace(rdb=SimpleNamespace(default_file_quota=5)),
+    )
+    return dispatcher, user, vectors
+
+
+async def submit(queue, task="one", file="file", digest=None, *, extra_metadata=None, **options):
+    dispatcher, user, _ = queue
+    return await dispatcher.dispatch_indexing(
+        task_id=task,
+        partition=PARTITION,
+        path=f"/data/{task}",
+        user={"id": user, "password": "private"},
+        metadata={
+            "file_id": file,
+            "filename": "doc.pdf",
+            "object_key": f"uploads/{task}",
+            "content_sha256": digest,
+            **(extra_metadata or {}),
+        },
+        workspace_ids=["workspace"],
+        replace=options.pop("replace", False),
+        indexation_config=options.pop("indexation_config", {"parsing_strategy": "marker"}),
+        embedder_name="model",
+        require_existing_partition=True,
+        **options,
+    )
+
+
+async def test_worker_receives_snapshot_and_encrypted_callback(queue, postgres_store, monkeypatch):
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    dispatcher, user, _ = queue
+    await postgres_store.user_repo.try_reserve_file_slot(user, "one", default_quota=5)
+    for _ in range(2):
+        assert await submit(queue, callback_token="credential", callback_url="https://example.org/cb") == "one"
+    assert await _file_count(postgres_store, user) == 1
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    assert job.object_key == "uploads/one"
+    assert job.payload["metadata"]["source"] == "/data/one"
+    assert job.payload["workspace_ids"] == ["workspace"]
+    assert job.payload["embedder_name"] == "model"
+    assert job.payload["require_existing_partition"]
+    assert job.payload["callback_token_encrypted"]
+    assert "credential" not in str(job.payload) and "private" not in str(job.payload)
+    assert await dispatcher.cancel_task("one")
+    assert await postgres_store.job_repo.heartbeat_jobs(
+        claims=[("one", job.attempt)], owner="worker", lease_seconds=60
+    ) == {"one": True}
+
+
+async def test_a_digest_submission_to_a_missing_partition_gets_the_controlled_404(queue, postgres_store):
+    """A digest submission's content claim used to hit its partition foreign key first, surfacing an ambiguous
+    database error instead of PARTITION_NOT_FOUND, and marking the admission as maybe-committed (#1647 review)."""
+    dispatcher, user, _ = queue
+    from core.utils.exceptions import OpenRAGError
+
+    with pytest.raises(OpenRAGError) as err:
+        await dispatcher.dispatch_indexing(
+            task_id="no-partition",
+            partition="no-such-partition",
+            path="/data/no-partition",
+            user={"id": user, "password": "private"},
+            metadata={
+                "file_id": "no-partition",
+                "filename": "doc.pdf",
+                "object_key": "uploads/no-partition",
+                "content_sha256": "d" * 64,
+            },
+            workspace_ids=None,
+            replace=False,
+            indexation_config={"parsing_strategy": "marker"},
+        )
+    assert err.value.code == "PARTITION_NOT_FOUND" and err.value.status_code == 404
+    assert not indexing_worker_may_be_running(err.value)
+
+
+async def test_an_admission_exit_error_keeps_the_preservation_marker(queue, postgres_store, monkeypatch):
+    """A connection drop while leaving `queue_admission` (the session unlock) is translated to
+    `PostgresUnavailableError` — an OpenRAGError — after enqueue may have committed. It must keep the
+    preservation marker so the upload route doesn't delete an accepted job's staged object (#1647 review)."""
+    repo = postgres_store.job_repo
+    admission = repo.queue_admission
+
+    @asynccontextmanager
+    async def dropping_exit(job_id):
+        async with admission(job_id) as connection:
+            yield connection
+        # The decorator on the real context manager translates the drop like this.
+        raise PostgresUnavailableError("connection dropped during unlock") from OSError("dropped")
+
+    monkeypatch.setattr(repo, "queue_admission", dropping_exit)
+    from core.utils.exceptions import OpenRAGError
+
+    with pytest.raises(OpenRAGError) as err:
+        await submit(queue, task="admission-exit", file="admission-exit")
+    assert indexing_worker_may_be_running(err.value)
+    assert await queue[0].get_task_state("admission-exit") == "QUEUED"
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["another-users-slot", "replacement-with-own-slot"])
+async def test_admission_rejects_an_incompatible_reservation(queue, postgres_store, replace):
+    dispatcher, user, _ = queue
+    owner = user if replace else await _create_user(postgres_store, file_quota=5)
+    await postgres_store.user_repo.try_reserve_file_slot(owner, "one", default_quota=5)
+
+    with pytest.raises(ConflictError) as err:
+        await submit(queue, replace=replace)
+
+    assert err.value.code == "INDEXING_JOB_ID_CONFLICT"
+    assert await dispatcher.get_task_state("one") is None
+    assert await _reservations(postgres_store, owner) == 1
+    assert await postgres_store.file_fence_repo.get(partition=PARTITION, file_id="file") is None
+
+
+async def test_conflicting_replace_rolls_back_supersession_and_claim(queue, postgres_store):
+    dispatcher, user, _ = queue
+    await submit(queue, digest="old")
+    await submit(queue, "other", "different", "busy")
+    with pytest.raises(ConflictError) as err:
+        await submit(queue, "bad", digest="busy", replace=True)
+    assert err.value.code == "DOCUMENT_CONTENT_EXISTS"
+    assert await dispatcher.get_task_state("one") == "QUEUED"
+    assert await dispatcher.get_task_state("bad") is None
+    assert await _reservations(postgres_store, user) == 2
+    await submit(queue, "new", digest="old", replace=True, extra_metadata={"title": "Changed"})
+    assert await dispatcher.get_task_error_reason("one") == "superseded"
+    assert await dispatcher.cancel_task("new")
+    assert not await dispatcher.cancel_task("new")
+    assert await submit(queue, "again", digest="old") == "again"
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_identical_replacement_keeps_the_unfinished_job(queue, postgres_store, running):
+    await submit(queue, digest="same", replace=True)
+    if running:
+        await postgres_store.job_repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    with pytest.raises(ConflictError) as err:
+        await submit(queue, "retry", digest="same", replace=True)
+
+    assert err.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
+    assert err.value.extra["existing_task_id"] == "one"
+    assert await postgres_store.job_repo.get_job("retry") is None
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+
+async def test_a_queued_retry_reports_no_error_yet(queue, postgres_store):
+    """A job requeued after a dependency failure keeps its error on the row as history; the task error reads
+    must not report a job that is still waiting to retry as failed (#1647 review)."""
+    dispatcher, _, _ = queue
+    await submit(queue, task="waits", file="waits")
+    repo = postgres_store.job_repo
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    await repo.fail_job(
+        job_id=job.id,
+        attempt=job.attempt,
+        owner="worker",
+        error="Traceback ... VDBUnavailableError: embedder unreachable",
+        error_reason="VDBUnavailableError: embedder unreachable",
+        failure=classify_failure(VDBUnavailableError("embedder unreachable")),
+    )
+    assert await dispatcher.get_task_state("waits") == "QUEUED"
+    assert await dispatcher.get_task_error("waits") is None
+    assert await dispatcher.get_task_error_reason("waits") is None
+
+
+async def test_a_replacement_with_a_different_processing_config_is_not_the_same_submission(queue, postgres_store):
+    """Same file, same digest, but a different indexation config or embedder: the pipeline would run differently,
+    so the replacement is queued instead of rejected as already indexing (#1647 review)."""
+    dispatcher, _, _ = queue
+    await submit(queue, digest="config", replace=True)
+
+    assert (
+        await submit(
+            queue,
+            "reconfigured",
+            digest="config",
+            replace=True,
+            indexation_config={"parsing_strategy": "marker", "max_topic_tags": 5},
+        )
+        == "reconfigured"
+    )
+    assert await dispatcher.get_task_state("one") == "CANCELLED"
+    assert await dispatcher.get_task_state("reconfigured") == "QUEUED"
+
+
+async def test_changed_replacement_inherits_a_running_jobs_claim(queue, postgres_store):
+    repo = postgres_store.job_repo
+    await submit(queue, digest="same", replace=True)
+    [running] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    await submit(queue, "changed", digest="same", replace=True, extra_metadata={"title": "Changed"})
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+    await repo.cancel_job("one")
+    await repo.give_back_job(job_id="one", attempt=running.attempt, owner="worker")
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:changed"
+    [replacement] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    assert replacement.id == "changed"
+
+
+async def test_job_service_reads_without_actor_and_scopes_users(queue, postgres_store):
+    dispatcher, user, _ = queue
+    await submit(queue)
+    service = JobService(None, job_repo=postgres_store.job_repo)
+    assert await service.get_user_pending_task_count(user) == 1
+    assert await service.get_user_pending_task_count(None) == 0
+    assert (await service.get_queue_info())["tasks"]["active"] == 1
+    assert (await service.get_active_task_counts())["QUEUED"] == 1
+    assert await service.list_tasks(is_admin=False, user_id=user + 1) == []
+    page = await service.list_tasks(is_admin=False, user_id=user, limit=1)
+    assert page["pagination"]["total"] == 1
+    assert page["tasks"][0]["task_id"] == "one"
+    assert (await service.get_task_details("one"))["user_id"] == user
+    assert (await service.get_task_stage_progress("one"))["events"] == []
+    assert await service.get_task_stage_progress("missing") is None
+    assert await service.get_task_details("missing") is None
+    await dispatcher.cancel_task("one")
+    assert await service.get_user_pending_task_count(user) == 0
+    assert await dispatcher.get_task_error("one") is None
+
+
+async def test_delete_stops_waiting_replace_and_releases_fence(queue, postgres_store):
+    dispatcher, _, vectors = queue
+    await submit(queue)
+    repo = postgres_store.job_repo
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    await submit(queue, "waiting", replace=True)
+    deletion = asyncio.create_task(dispatcher.delete_file("file", PARTITION))
+    async with asyncio.timeout(3):
+        while not (await repo.get_job("one")).cancel_requested:
+            await asyncio.sleep(0.01)
+        assert await dispatcher.get_task_state("waiting") == "CANCELLED"
+        assert not deletion.done()
+        assert (
+            await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")
+        ).kind == FileFenceKind.DELETE
+        vectors.delete_by_filter.assert_not_awaited()
+        await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+        await deletion
+    assert await postgres_store.file_fence_repo.get(partition=PARTITION, file_id="file") is None
+    assert vectors.delete_by_filter.await_count == 2
+    await dispatcher.delete_file("file", "missing")
+    assert vectors.delete_by_filter.await_count == 2
+
+
+async def test_delete_waits_for_vector_write_after_the_job_is_reclaimed(queue, postgres_store):
+    from core.utils.exceptions import FileFenceLostError
+
+    dispatcher, _, vectors = queue
+    repo = postgres_store.job_repo
+    await submit(queue)
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    guard = {"partition": PARTITION, "file_id": "file", "job_id": job.id, "attempt": job.attempt, "owner": "worker"}
+    deletion = None
+    try:
+        async with repo.vector_write_guard(**guard):
+            deletion = asyncio.create_task(dispatcher.delete_file("file", PARTITION))
+            async with asyncio.timeout(3):
+                while not (await repo.get_job(job.id)).cancel_requested:
+                    await asyncio.sleep(0.01)
+            await postgres_store.pool.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+            )
+            await repo.sweep_queue()
+            assert (await repo.get_job(job.id)).status.value == "CANCELLED"
+            assert await repo.has_running_file_job(PARTITION, "file")
+            vectors.delete_by_filter.assert_not_awaited()
+            assert not deletion.done()
+        await asyncio.wait_for(deletion, 3)
+    finally:
+        if deletion is not None and not deletion.done():
+            deletion.cancel()
+            await asyncio.gather(deletion, return_exceptions=True)
+
+    assert vectors.delete_by_filter.await_count == 2
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A reclaimed attempt must not start another vector write.")
+
+
+async def _claimed_guard(queue, postgres_store):
+    repo = postgres_store.job_repo
+    await submit(queue)
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    guard = {"partition": PARTITION, "file_id": "file", "job_id": job.id, "attempt": job.attempt, "owner": "worker"}
+    return repo, job, guard
+
+
+async def test_a_vector_write_may_start_on_a_lease_that_ran_out_before_any_reclaim(queue, postgres_store):
+    """The token decides, as in a catalog commit: refusing it would fail the file instead of retrying it."""
+    from core.utils.exceptions import FileFenceLostError
+
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+    )
+
+    async with repo.vector_write_guard(**guard):
+        # The delete probe still sees the write, whatever the lease says.
+        assert await repo.has_running_file_job(PARTITION, "file")
+
+    # Once the sweeper has reclaimed the job, the old attempt is refused.
+    await repo.sweep_queue()
+    assert (await repo.get_job(job.id)).status.value == "QUEUED"
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A reclaimed attempt must not start a vector write.")
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param("UPDATE jobs SET cancel_requested = true WHERE id = $1", id="cancel-requested"),
+        pytest.param("UPDATE jobs SET status = 'QUEUED' WHERE id = $1", id="not-serializing"),
+        pytest.param("UPDATE jobs SET lease_owner = 'another-worker' WHERE id = $1", id="owner-changed"),
+        pytest.param("UPDATE jobs SET attempt = attempt + 1 WHERE id = $1", id="attempt-changed"),
+        pytest.param(
+            "UPDATE file_fences SET holder_id = 'another-job' "
+            "WHERE holder_id = $1 AND partition_name = 'dispatch' AND file_id = 'file'",
+            id="fence-lost",
+        ),
+    ],
+)
+async def test_a_vector_write_is_refused_when_any_one_condition_of_the_live_attempt_fails(
+    queue, postgres_store, refusal
+):
+    """Each condition alone refuses the write, so none can be dropped unnoticed."""
+    from core.utils.exceptions import FileFenceLostError
+
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    async with repo.vector_write_guard(**guard):
+        pass  # the attempt is live before the change
+
+    await postgres_store.pool.execute(refusal, job.id)
+
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A write of an attempt that is not the live one must not start.")
+
+
+def _fail_when_running(monkeypatch, fragment):
+    """Make asyncpg time out on the statement holding ``fragment``, the session left open."""
+    real = asyncpg.Connection.execute
+
+    async def execute(self, query, *args, **kwargs):
+        if fragment in query:
+            raise TimeoutError
+        return await real(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "execute", execute)
+
+
+async def _drop_the_guards_session(pool):
+    """End the server session holding the vector write lock, as a Postgres restart would."""
+    await pool.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ShareLock'"
+    )
+    await asyncio.sleep(0.2)
+
+
+@pytest.mark.parametrize("failure", ["unlock", "pool-reset", "session-dropped"])
+async def test_a_finished_vector_write_survives_a_lock_that_cannot_be_released(
+    queue, postgres_store, monkeypatch, failure
+):
+    """Milvus has acknowledged the write: failing the attempt there would remove its vectors."""
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+
+    async with repo.vector_write_guard(**guard):
+        assert await repo.has_running_file_job(PARTITION, "file")
+        if failure == "session-dropped":
+            await _drop_the_guards_session(postgres_store.pool)
+        else:
+            _fail_when_running(monkeypatch, "unlock_shared" if failure == "unlock" else "unlock_all")
+    monkeypatch.undo()
+
+    # The lock went with its session, so a delete doesn't wait for this write.
+    await repo.give_back_job(job_id=guard["job_id"], attempt=guard["attempt"], owner="worker")
+    async with asyncio.timeout(3):
+        while await repo.has_running_file_job(PARTITION, "file"):
+            await asyncio.sleep(0.01)
+
+
+async def test_a_failed_vector_write_keeps_its_own_error_when_the_lock_cannot_be_released(
+    queue, postgres_store, monkeypatch
+):
+    """The write's error decides the retry, not the unlock's."""
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+
+    with pytest.raises(ValueError, match="the write failed"):
+        async with repo.vector_write_guard(**guard):
+            _fail_when_running(monkeypatch, "unlock_shared")
+            raise ValueError("the write failed")
+
+
+def _time_out_soon(monkeypatch, method, fragment):
+    """Give the statement holding ``fragment`` asyncpg's own command timeout, a short one."""
+    real = getattr(asyncpg.Connection, method)
+
+    async def call(self, query, *args, **kwargs):
+        return await real(self, query, *args, **({**kwargs, "timeout": 0.2} if fragment in query else kwargs))
+
+    monkeypatch.setattr(asyncpg.Connection, method, call)
+
+
+@pytest.mark.parametrize("step", ["lock", "live-check", "live-check-then-reset"])
+async def test_postgres_too_slow_to_admit_a_vector_write_does_not_charge_the_job(
+    queue, postgres_store, monkeypatch, step
+):
+    """Nothing is known about the attempt, so nothing is written; and it isn't the file's fault."""
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    # One more charged failure would end the job, and its upload with it.
+    await postgres_store.pool.execute("UPDATE jobs SET failures = max_attempts - 1 WHERE id = $1", job.id)
+
+    async with postgres_store.pool.acquire() as blocker, blocker.transaction():
+        if step == "lock":
+            await blocker.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                f"openrag.queue.vector-write:{PARTITION}",
+                "file",
+            )
+            _time_out_soon(monkeypatch, "execute", "pg_advisory_lock_shared")
+        else:
+            await blocker.execute("LOCK TABLE file_fences IN ACCESS EXCLUSIVE MODE")
+            _time_out_soon(monkeypatch, "fetchval", "JOIN file_fences")
+            if step == "live-check-then-reset":
+                _fail_when_running(monkeypatch, "unlock_all")
+        with pytest.raises(PostgresUnavailableError) as raised:
+            async with repo.vector_write_guard(**guard):
+                pytest.fail("A write must not start before its attempt is known to be live.")
+        monkeypatch.undo()
+
+    outcome = await repo.fail_job(
+        job_id=job.id,
+        attempt=job.attempt,
+        owner="worker",
+        error="traceback",
+        error_reason="reason",
+        failure=classify_failure(raised.value),
+    )
+    after = await repo.get_job(job.id)
+    assert (outcome, after.status.value, after.failures) == ("requeued", "QUEUED", job.max_attempts - 1)
+    assert not await repo.has_running_file_job(PARTITION, "file")
+
+
+@pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
+async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkeypatch, kind):
+    dispatcher, _, vectors = queue
+    cancel = postgres_store.job_repo.cancel_file_jobs
+    fences = postgres_store.file_fence_repo
+
+    async def recreate_after_cancel(partition, file_id, *, delete_holder_id):
+        assert await cancel(partition, file_id, delete_holder_id=delete_holder_id) is None
+        await postgres_store.partition_repo.create_partition(partition)
+        # Match one half of the ownership check at a time.
+        await fences.acquire(
+            partition=partition,
+            file_id=file_id,
+            kind=kind,
+            ttl_seconds=60,
+            holder_id="other-delete" if kind == FileFenceKind.DELETE else delete_holder_id,
+        )
+        return None
+
+    monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", recreate_after_cancel)
+    await dispatcher.delete_file("file", "recreated")
+    vectors.delete_by_filter.assert_not_awaited()
+    assert await fences.get_live(partition="recreated", file_id="file") is not None
+
+
+async def test_copy_and_metadata_share_storage_fences(queue, postgres_store):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    assert await repo.add_file_to_partition("file", PARTITION, file_metadata={"title": "old"})
+    vectors.query_chunks_by_filter.return_value = [{"text": "a", "file_id": "file"}]
+    await dispatcher.update_file_metadata("file", {"title": "new"}, PARTITION, None)
+    assert (await repo.get_file_metadata("file", PARTITION))["title"] == "new"
+    await dispatcher.copy_file("file", {"file_id": "copy", "partition": PARTITION}, PARTITION, None)
+    assert (await repo.get_file_metadata("copy", PARTITION))["title"] == "new"
+    await submit(queue, replace=True)
+    with pytest.raises(ConflictError):
+        await dispatcher.copy_file("file", {"file_id": "refused"}, PARTITION, None)
+    vectors.insert_entities.assert_awaited_once()
+
+
+async def test_client_disconnect_after_commit_keeps_upload(queue, postgres_store, monkeypatch):
+    enqueue = postgres_store.job_repo.enqueue
+    committed = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        result = await enqueue(*args, **kwargs)
+        committed.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(postgres_store.job_repo, "enqueue", delayed)
+    request = asyncio.create_task(submit(queue, digest="kept"))
+    await asyncio.wait_for(committed.wait(), timeout=5)
+    request.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError) as err:
+        await request
+    assert indexing_worker_may_be_running(err.value)
+    assert await queue[0].get_task_state("one") == "QUEUED"
+
+
+async def test_dependency_wait_is_public_only_while_queued(queue, postgres_store):
+    _, user, _ = queue
+    repo = postgres_store.job_repo
+    service = JobService(None, job_repo=repo)
+    await submit(queue)
+    initial = await service.get_task_details("one")
+    assert initial["first_failed_at"] is None and initial["error_code"] is None
+    claim = {"lanes": ["gpu-marker"], "limit": 1, "owner": "worker", "lease_seconds": 60}
+    [job] = await repo.claim_jobs(**claim)
+    assert (
+        await repo.fail_job(
+            job_id=job.id,
+            attempt=job.attempt,
+            owner=job.lease_owner,
+            failure=classify_failure(VDBUnavailableError("internal endpoint")),
+            error="internal endpoint",
+            error_reason="internal endpoint",
+        )
+        == "requeued"
+    )
+    stored = await repo.get_job(job.id)
+    expected = {
+        **initial,
+        "error_code": "dependency_unavailable",
+        "first_failed_at": stored.first_failed_at.isoformat(),
+    }
+    authorized = await service.get_task_details(job.id, require_owner_identity=True)
+    assert authorized == expected
+    [row] = await service.list_tasks(is_admin=False, user_id=user)
+    assert row["details"] == expected
+    assert "internal endpoint" not in str(row)
+    page = await service.list_tasks(is_admin=True, user_id=None, limit=1)
+    assert page["tasks"][0]["details"] == expected
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = now() WHERE id = $1", job.id)
+    [retry] = await repo.claim_jobs(**claim)
+    assert retry.first_failed_at == stored.first_failed_at
+    import json
+
+    from api.routers.admin.indexing import get_task_status
+
+    response = await get_task_status(None, job.id, task_details=authorized, service=queue[0])
+    payload = json.loads(response.body)
+    assert payload["task_state"] == "QUEUED" and payload["details"] == expected
+    fresh = await service.get_task_details(job.id)
+    response = await get_task_status(None, job.id, task_details=fresh, service=queue[0])
+    payload = json.loads(response.body)
+    assert payload["task_state"] == "SERIALIZING" and payload["details"] == initial
+
+
+async def test_concurrent_duplicate_uploads_keep_one_claim_and_slot(queue, postgres_store):
+    dispatcher, user, vectors = queue
+    other = await _create_user(postgres_store, file_quota=5)
+    second = (dispatcher, other, vectors)
+    async with asyncio.timeout(10):
+        results = await asyncio.gather(
+            submit(queue, "one", "first", "same"),
+            submit(second, "two", "second", "same"),
+            return_exceptions=True,
+        )
+    (winner,) = [i for i, result in enumerate(results) if isinstance(result, str)]
+    rejected = results[1 - winner]
+    assert isinstance(rejected, ConflictError) and rejected.code == "DOCUMENT_CONTENT_EXISTS"
+    assert await _reservations(postgres_store, (user, other)[winner]) == 1
+    assert await _reservations(postgres_store, (user, other)[1 - winner]) == 0
+    assert await dispatcher.get_task_state(("one", "two")[1 - winner]) is None
+    assert (
+        await postgres_store.file_fence_repo.get(partition=PARTITION, file_id=("first", "second")[1 - winner]) is None
+    )
+    # Expiry alone cannot free a live job's claim. Cancellation must free it.
+    await postgres_store.pool.execute("UPDATE file_content_claims SET expires_at = now() - interval '1 day'")
+    with pytest.raises(ConflictError, match="already exists"):
+        await submit(queue, "third", "third", "same")
+    assert await dispatcher.cancel_task(results[winner])
+    assert await submit(queue, "third", "third", "same") == "third"
+
+
+async def test_crossed_replacements_do_not_deadlock(queue, postgres_store, monkeypatch):
+    dispatcher, _, vectors = queue
+    second = (dispatcher, await _create_user(postgres_store, file_quota=5), vectors)
+    await submit(queue, "one", "first", "a")
+    await submit(second, "two", "second", "b")
+
+    # Crossed submissions must resolve the conflict before supersession.
+    barrier = asyncio.Barrier(2)
+    claim = postgres_store.document_repo.claim_content_sha256
+
+    async def synchronized_claim(*args, **kwargs):
+        await barrier.wait()
+        return await claim(*args, **kwargs)
+
+    monkeypatch.setattr(postgres_store.document_repo, "claim_content_sha256", synchronized_claim)
+    async with asyncio.timeout(10):
+        results = await asyncio.gather(
+            submit(queue, "three", "first", "b", replace=True),
+            submit(second, "four", "second", "a", replace=True),
+            return_exceptions=True,
+        )
+    for result in results:
+        assert isinstance(result, ConflictError), repr(result)
+        assert result.code == "DOCUMENT_CONTENT_EXISTS"
+    for task in ("one", "two"):
+        assert await dispatcher.get_task_state(task) == "QUEUED"
+    for task in ("three", "four"):
+        assert await dispatcher.get_task_state(task) is None
+
+
+async def test_claim_precedes_enqueue_and_is_released_on_rejection(queue, postgres_store, monkeypatch):
+    repo = postgres_store.job_repo
+    enqueue = repo.enqueue
+
+    async def reject(job, **kwargs):
+        # Another connection sees the claim before the job transaction opens.
+        assert (
+            await postgres_store.pool.fetchval(
+                "SELECT claim_token FROM file_content_claims WHERE content_sha256 = 'held'"
+            )
+            == "job:one"
+        )
+        assert await repo.get_job(job.id) is None
+        raise ConflictError("busy", code="DOCUMENT_INDEXING_IN_PROGRESS")
+
+    monkeypatch.setattr(repo, "enqueue", reject)
+    with pytest.raises(ConflictError, match="busy"):
+        await submit(queue, digest="held")
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM file_content_claims") == 0
+    monkeypatch.setattr(repo, "enqueue", enqueue)
+    assert await submit(queue, digest="held") == "one"
+    assert await submit(queue, digest="held") == "one"
+    with pytest.raises(ConflictError) as err:
+        await submit(queue, "retry", digest="held")
+    assert err.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
+
+
+async def test_lost_commit_response_keeps_the_accepted_jobs_claim(queue, postgres_store, monkeypatch):
+    repo = postgres_store.job_repo
+    enqueue = repo.enqueue
+
+    async def lost_response(*args, **kwargs):
+        await enqueue(*args, **kwargs)
+        raise ConnectionError("response lost")
+
+    monkeypatch.setattr(repo, "enqueue", lost_response)
+    with pytest.raises(ConnectionError) as err:
+        await submit(queue, digest="held")
+    assert indexing_worker_may_be_running(err.value)
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+
+async def test_lost_claim_rolls_back_replacement_and_preserves_original(queue, postgres_store, monkeypatch):
+    dispatcher, user, _ = queue
+    await submit(queue, digest="old")
+    repo = postgres_store.job_repo
+    enqueue = repo.enqueue
+
+    async def lose_claim(job, **kwargs):
+        await postgres_store.pool.execute("DELETE FROM file_content_claims WHERE claim_token = 'job:new'")
+        return await enqueue(job, **kwargs)
+
+    monkeypatch.setattr(repo, "enqueue", lose_claim)
+    with pytest.raises(ConflictError) as error:
+        await submit(queue, "new", digest="new", replace=True)
+    assert error.value.code == "DOCUMENT_CONTENT_EXISTS"
+    assert await dispatcher.get_task_state("new") is None
+    assert await dispatcher.get_task_state("one") == "QUEUED"
+    assert await _reservations(postgres_store, user) == 1
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+    fence = await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")
+    assert fence.holder_id == "one"
+
+
+@pytest.mark.parametrize("with_actor", [False, True])
+async def test_active_jobs_are_never_truncated_by_history_limit(queue, postgres_store, with_actor, monkeypatch):
+    await postgres_store.pool.execute("""
+        INSERT INTO jobs (id, partition, status, lane, file_id)
+        SELECT i::text, 'dispatch', CASE WHEN i <= 501 THEN 'QUEUED' ELSE 'FAILED' END,
+               'gpu-marker', i::text FROM generate_series(1, 1002) i
+    """)
+    service = JobService(object() if with_actor else None, job_repo=postgres_store.job_repo)
+    if with_actor:
+        monkeypatch.setattr(service, "_call", AsyncMock(return_value={}))
+    for status, expected in [("active", 501), ("queued", 501), (None, 1001), ("failed", 500)]:
+        assert len(await service.list_tasks(is_admin=True, user_id=None, task_status=status)) == expected
+
+
+async def test_abandoned_claim_waits_for_grace_and_inflight_enqueue(queue, postgres_store):
+    from services.persistence.queue_locks import lock_enqueue_on
+
+    pool = postgres_store.pool
+    await pool.execute("""INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                          VALUES ('dispatch','digest','lost','job:lost')""")
+    with pytest.raises(ConflictError):
+        await submit(queue, digest="digest")
+    await pool.execute("UPDATE file_content_claims SET expires_at = now() + interval '23 hours'")
+    async with pool.acquire() as conn, conn.transaction():
+        await lock_enqueue_on(conn, "lost")
+        with pytest.raises(ConflictError):
+            await asyncio.wait_for(submit(queue, digest="digest"), 3)
+    await submit(queue, digest="digest")
+    assert await pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+
+async def test_admission_holds_the_enqueue_lock_until_it_ends(postgres_store):
+    """The claim commits in its own transaction before the enqueue. The admission's session lock is what stops
+    another upload's recovery from deleting that claim meanwhile (#1647 review)."""
+    from services.persistence.queue_locks import try_lock_enqueue_on
+
+    pool = postgres_store.pool
+    async with postgres_store.job_repo.queue_admission("locked"):
+        async with pool.acquire() as other, other.transaction():
+            assert not await try_lock_enqueue_on(other, "locked")
+    async with pool.acquire() as other, other.transaction():
+        assert await try_lock_enqueue_on(other, "locked")
+
+
+async def test_a_claim_in_flight_survives_another_uploads_recovery(queue, postgres_store):
+    """The same, end to end: with an admission open for ``job:lost`` the claim is past the grace window, and a
+    second upload of the same content must not take it over (it would double-admit the content)."""
+    pool = postgres_store.pool
+    await pool.execute("""INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                          VALUES ('dispatch','inflight','lost','job:lost')""")
+    await pool.execute("UPDATE file_content_claims SET expires_at = now() + interval '23 hours' WHERE file_id = 'lost'")
+    async with postgres_store.job_repo.queue_admission("lost"):
+        with pytest.raises(ConflictError):
+            await asyncio.wait_for(submit(queue, task="other", file="other", digest="inflight"), 3)
+    assert await pool.fetchval("SELECT claim_token FROM file_content_claims WHERE content_sha256 = 'inflight'") == (
+        "job:lost"
+    )
+    await pool.execute("DELETE FROM file_content_claims WHERE content_sha256 = 'inflight'")
+
+
+async def test_fenced_copy_waits_for_the_catalog_writer(queue, postgres_store):
+    """A fenced copy's insert has no visible row to lock yet: the read has to wait on the fence row the writer
+    holds, or it reports the copy as not committed and the vectors it wrote are removed (#1647 review)."""
+    from core.models.catalog import FileFenceKind
+
+    dispatcher, _, _ = queue
+    pool = postgres_store.pool
+    await postgres_store.file_fence_repo.acquire(
+        partition=PARTITION, file_id="fenced-copy", kind=FileFenceKind.INDEX, holder_id="writer", ttl_seconds=60
+    )
+    try:
+        async with pool.acquire() as writer, writer.transaction():
+            await writer.execute(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = 'fenced-copy' FOR UPDATE", PARTITION
+            )
+            indexed_at = await writer.fetchval(
+                "INSERT INTO files (partition_name, file_id) VALUES ($1, 'fenced-copy') RETURNING indexed_at",
+                PARTITION,
+            )
+            recovery = asyncio.create_task(
+                dispatcher._copy_committed("fenced-copy", PARTITION, indexed_at, fenced=True)
+            )
+            async with asyncio.timeout(3):
+                while not await pool.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    writer.get_server_pid(),
+                ):
+                    assert not recovery.done(), "the fenced read did not wait for the writer"
+                    await asyncio.sleep(0.01)
+        assert await asyncio.wait_for(recovery, 3)
+    finally:
+        await pool.execute("DELETE FROM files WHERE file_id = 'fenced-copy'")
+        await pool.execute("DELETE FROM file_fences WHERE file_id = 'fenced-copy'")
+
+
+async def test_enqueue_refuses_content_whose_claim_is_not_held(postgres_store):
+    """The admission claims the digest before the enqueue, but the enqueue re-checks under its own locks: a job
+    whose digest has no claim of its own (or a predecessor's it can inherit) must not be admitted."""
+    from core.models.catalog import IndexationJob
+
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    user = await _create_user(postgres_store, file_quota=5)
+    job = IndexationJob(
+        id="unclaimed",
+        partition=PARTITION,
+        file_id="unclaimed",
+        user_id=user,
+        lane="gpu-marker",
+        object_key="uploads/unclaimed",
+        payload={"metadata": {"content_sha256": "no-claim"}},
+    )
+
+    with pytest.raises(ConflictError) as raised:
+        await postgres_store.job_repo.enqueue(job, default_quota=5)
+    assert raised.value.code == "DOCUMENT_CONTENT_EXISTS"
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM jobs WHERE id = 'unclaimed'") == 0
+
+
+async def test_a_retry_reuses_the_claim_its_first_attempt_committed(queue, postgres_store):
+    """The first attempt committed its claim and died before the enqueue. Its retry carries the same job id, so
+    the claim is its own: it must be admitted, not refused as a duplicate of itself."""
+    pool = postgres_store.pool
+    await pool.execute("""INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                          VALUES ('dispatch','retry','retried','job:retried')""")
+
+    assert await submit(queue, task="retried", file="retried", digest="retry") == "retried"
+    assert await pool.fetchval("SELECT claim_token FROM file_content_claims WHERE content_sha256 = 'retry'") == (
+        "job:retried"
+    )
+
+
+async def test_delete_keeps_the_fence_when_the_drain_read_fails(queue, postgres_store, monkeypatch):
+    """A failed `has_running_file_job` means settlement is unconfirmed: the DELETE fence must be left in place
+    (as the drain timeout leaves it), not released while a worker's vector batch can still apply (#1647 review)."""
+    from core.utils.exceptions import FileFenceUnavailableError, PostgresUnavailableError
+
+    dispatcher, _, vectors = queue
+    await submit(queue, task="drain-read-fails", file="drain-read-fails")
+    repo = postgres_store.job_repo
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    async def failing_read(partition, file_id):
+        raise PostgresUnavailableError("database unreachable")
+
+    monkeypatch.setattr(repo, "has_running_file_job", failing_read)
+    with pytest.raises(FileFenceUnavailableError, match="still stopping"):
+        await dispatcher.delete_file("drain-read-fails", PARTITION)
+
+    fence = await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="drain-read-fails")
+    assert fence is not None and fence.kind == FileFenceKind.DELETE
+    vectors.delete_by_filter.assert_not_awaited()
+    # Cleanup for the session fixture: expire the retained fence, give the job
+    # back, then let a healthy read finish the delete.
+    monkeypatch.undo()
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = now() - interval '1 second' WHERE file_id = 'drain-read-fails'"
+    )
+    await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+    await dispatcher.delete_file("drain-read-fails", PARTITION)
+
+
+async def test_delete_raises_when_a_metadata_update_took_the_fence(queue, postgres_store, monkeypatch):
+    """The delete's own fence expired and a metadata update holds the file now: the delete must report the fence
+    loss (a retryable 409), not return 204 while the file remains (#1647 review)."""
+    from core.utils.exceptions import FileFenceUnavailableError
+
+    dispatcher, _, vectors = queue
+    await submit(queue, task="fence-taken", file="fence-taken")
+    cancel = postgres_store.job_repo.cancel_file_jobs
+
+    async def expire_and_hand_over(*args, **kwargs):
+        result = await cancel(*args, **kwargs)
+        await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+        await postgres_store.file_fence_repo.acquire(
+            partition=PARTITION,
+            file_id="fence-taken",
+            kind=FileFenceKind.METADATA,
+            holder_id="metadata",
+            ttl_seconds=60,
+        )
+        return result
+
+    monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", expire_and_hand_over)
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("fence-taken", PARTITION)
+    vectors.delete_by_filter.assert_not_awaited()
+
+
+async def test_delete_losing_ownership_during_drain_leaves_storage_alone(queue, postgres_store, monkeypatch):
+    from core.utils.exceptions import FileFenceUnavailableError
+
+    dispatcher, _, vectors = queue
+
+    async def hand_over(partition, file_id):
+        await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+        await postgres_store.file_fence_repo.acquire(
+            partition=partition, file_id=file_id, kind=FileFenceKind.METADATA, holder_id="successor", ttl_seconds=60
+        )
+        return False
+
+    monkeypatch.setattr(postgres_store.job_repo, "has_running_file_job", hand_over)
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("file", PARTITION)
+    vectors.delete_by_filter.assert_not_awaited()
+    assert (await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")).holder_id == "successor"
+
+
+async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monkeypatch):
+    from core.utils.exceptions import FileFenceUnavailableError
+
+    dispatcher, _, vectors = queue
+    cancel = postgres_store.job_repo.cancel_file_jobs
+
+    async def expire(*args, **kwargs):
+        result = await cancel(*args, **kwargs)
+        await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+        return result
+
+    monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", expire)
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("file", PARTITION)
+    vectors.delete_by_filter.assert_not_awaited()
+
+
+async def test_identical_retries_serialize_claim_and_enqueue(queue, postgres_store, monkeypatch):
+    repo = postgres_store.job_repo
+    enqueue = repo.enqueue
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_first(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
+        return await enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "enqueue", pause_first)
+    first = asyncio.create_task(submit(queue, digest="same"))
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        second = asyncio.create_task(submit(queue, digest="same"))
+        resume.set()
+        assert await asyncio.wait_for(asyncio.gather(first, second), 3) == ["one", "one"]
+    finally:
+        resume.set()
+        await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM jobs") == 1
+
+
+async def test_rejected_retry_cannot_release_another_admissions_claim(queue, postgres_store, monkeypatch):
+    repo = postgres_store.job_repo
+    enqueue = repo.enqueue
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_valid(job, **kwargs):
+        if job.object_key:
+            entered.set()
+            await resume.wait()
+        return await enqueue(job, **kwargs)
+
+    monkeypatch.setattr(repo, "enqueue", pause_valid)
+    valid = asyncio.create_task(submit(queue, digest="same"))
+    rejected = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        rejected = asyncio.create_task(submit(queue, digest="same", extra_metadata={"object_key": None}))
+        resume.set()
+        assert await asyncio.wait_for(valid, 3) == "one"
+        with pytest.raises(ValueError, match="object key"):
+            await asyncio.wait_for(rejected, 3)
+    finally:
+        resume.set()
+        await asyncio.gather(valid, *([rejected] if rejected is not None else []), return_exceptions=True)
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+
+async def test_delete_timeout_does_not_remove_storage(queue, postgres_store):
+    from core.utils.exceptions import ServiceUnavailableError
+
+    dispatcher, _, vectors = queue
+    await submit(queue)
+    await postgres_store.job_repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    dispatcher._timeout = 0.05
+    with pytest.raises(ServiceUnavailableError) as raised:
+        await dispatcher.delete_file("file", PARTITION)
+    assert raised.value.code == "FILE_FENCE_UNAVAILABLE"
+    vectors.delete_by_filter.assert_not_awaited()
+    fence = await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")
+    assert fence is not None and fence.kind is FileFenceKind.DELETE
+
+
+async def test_metadata_patch_refuses_a_catalog_row_without_chunks(queue, postgres_store):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={"title": "old"})
+    vectors.query_chunks_by_filter.return_value = []
+    with pytest.raises(ConflictError) as raised:
+        await dispatcher.update_file_metadata("file", {"title": "new"}, PARTITION, None)
+    assert raised.value.code == "DOCUMENT_CHUNKS_MISSING"
+    assert (await repo.get_file_metadata("file", PARTITION))["title"] == "old"
+
+
+@pytest.mark.parametrize("commit", [True, False])
+async def test_catalog_failure_only_restores_uncommitted_metadata(queue, postgres_store, monkeypatch, commit):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={"title": "old"})
+    vectors.query_chunks_by_filter.return_value = [{"file_id": "file", "title": "old"}]
+    update = repo.update_file_metadata_in_db
+
+    async def fail(*args):
+        if commit:
+            await update(*args)
+        raise ConnectionError("lost response")
+
+    monkeypatch.setattr(repo, "update_file_metadata_in_db", fail)
+    with pytest.raises(ConnectionError, match="lost response"):
+        await dispatcher.update_file_metadata("file", {"title": "new"}, PARTITION, None)
+    expected = "new" if commit else "old"
+    assert vectors.upsert_entities.await_args.args[0][0]["title"] == expected
+    assert (await repo.get_file_metadata("file", PARTITION))["title"] == expected
+
+
+async def test_lost_reply_keeps_repaired_chunks_when_catalog_already_matches(queue, postgres_store, monkeypatch):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={"title": "current"})
+    vectors.query_chunks_by_filter.return_value = [{"file_id": "file", "title": "stale"}]
+    update = repo.update_file_metadata_in_db
+
+    async def lose_reply(*args):
+        await update(*args)
+        raise ConnectionError("lost reply")
+
+    monkeypatch.setattr(repo, "update_file_metadata_in_db", lose_reply)
+    with pytest.raises(ConnectionError, match="lost reply"):
+        await dispatcher.update_file_metadata("file", {"title": "current"}, PARTITION, None)
+    vectors.upsert_entities.assert_awaited_once()
+    assert vectors.upsert_entities.await_args.args[0][0]["title"] == "current"
+
+
+async def test_unfenced_copy_waits_for_an_unconfirmed_insert(queue, postgres_store):
+    dispatcher, _, _ = queue
+    pool = postgres_store.pool
+    async with pool.acquire() as writer, writer.transaction():
+        indexed_at = await writer.fetchval(
+            "INSERT INTO files (partition_name, file_id) VALUES ($1, 'copy') RETURNING indexed_at", PARTITION
+        )
+        recovery = asyncio.create_task(dispatcher._copy_committed("copy", PARTITION, indexed_at, fenced=False))
+        async with asyncio.timeout(3):
+            while not await pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                writer.get_server_pid(),
+            ):
+                assert not recovery.done()
+                await asyncio.sleep(0.01)
+    assert await asyncio.wait_for(recovery, 3)
+
+
+async def test_copy_detects_reverted_edit_during_vector_read(queue, postgres_store):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={"title": "old"})
+
+    async def read(*args, **kwargs):
+        await repo.update_file_metadata_in_db("file", PARTITION, {"title": "temporary"})
+        await repo.update_file_metadata_in_db("file", PARTITION, {"title": "old"})
+        return [{"file_id": "file", "title": "temporary"}]
+
+    vectors.query_chunks_by_filter.side_effect = read
+    with pytest.raises(ConflictError) as raised:
+        await dispatcher.copy_file("file", {"file_id": "copy"}, PARTITION, None)
+    assert raised.value.code == "DOCUMENT_CHANGED_DURING_COPY"
+    vectors.insert_entities.assert_not_awaited()
+
+
+async def test_cancelled_copy_releases_claim_after_commit(queue, postgres_store, monkeypatch):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={}, content_sha256="hash")
+    claim = repo.claim_content_sha256
+    acquired = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause(**kwargs):
+        result = await claim(**kwargs)
+        acquired.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(repo, "claim_content_sha256", pause)
+    await postgres_store.partition_repo.create_partition("target")
+    task = asyncio.create_task(
+        dispatcher.copy_file("file", {"file_id": "copy", "partition": "target"}, PARTITION, None, deduplicate=True)
+    )
+    await asyncio.wait_for(acquired.wait(), 3)
+    task.cancel()
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM file_content_claims") == 0
+    vectors.insert_entities.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fail_copy", [True, False])
+async def test_release_failure_preserves_copy_outcome(queue, postgres_store, monkeypatch, fail_copy):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={}, content_sha256="hash")
+    await postgres_store.partition_repo.create_partition("target")
+    vectors.query_chunks_by_filter.return_value = [{"file_id": "file", "text": "content"}]
+    release = AsyncMock(side_effect=ConnectionError("release failed"))
+    monkeypatch.setattr(repo, "release_content_sha256_claim", release)
+    copy = dispatcher.copy_file("file", {"file_id": "copy", "partition": "target"}, PARTITION, None, deduplicate=True)
+    if fail_copy:
+        vectors.insert_entities.side_effect = RuntimeError("insert failed")
+        with pytest.raises(RuntimeError, match="insert failed"):
+            await copy
+    else:
+        await copy
+        assert await repo.get_file_metadata("copy", "target") is not None
+    release.assert_awaited_once()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -32,8 +32,35 @@ class IndexedCorpusState:
     document_ids_truncated: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SweepFileState:
+    """One file as the orphan sweep sees it, read in a single statement.
+
+    ``indexed_at`` is the catalog row's, ``None`` when the file has no row.
+    ``busy`` says something may still write the file's chunks or commit its
+    row: an unfinished job of the file, of any backend, or a fence row,
+    expired or not, since a catalog commit checks who holds the fence, not
+    whether it has expired.
+
+    ``stale_fence`` marks a file not busy only because a stale fence was
+    counted as gone, which a read that removes nothing does. Its holder may be
+    committing: the removal would wait for that commit and then see its row.
+    Never set once the stale fences are removed.
+    """
+
+    indexed_at: datetime | None
+    busy: bool
+    stale_fence: bool = False
+
+
 class DocumentRepository(ABC):
     """CRUD operations for documents."""
+
+    async def catalog_write_landed(
+        self, partition: str, file_id: str, holder_id: str | None, indexed_at: datetime | None
+    ) -> bool | None:
+        """Return a settled write outcome, or None when cleanup cannot be proven safe."""
+        return None
 
     @abstractmethod
     async def get_indexed_documents(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], datetime]:
@@ -44,10 +71,41 @@ class DocumentRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def get_indexed_versions(
+        self, keys: Collection[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[datetime, int | None]]:
+        """Like ``get_indexed_documents``, with each file's ``chunk_count`` (None when unknown) from the same read."""
+        raise NotImplementedError
+
+    @abstractmethod
     async def list_indexed_documents(
         self, partition: str, *, before: datetime, after: str | None = None, limit: int = 500
     ) -> list[str]:
         """Keyset page of file IDs indexed before a cutoff, ordered by file ID."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_sweep_states(
+        self,
+        keys: Collection[tuple[str, str]],
+        *,
+        stale_fence_seconds: float,
+        drop_stale_fences: bool = False,
+    ) -> dict[tuple[str, str], SweepFileState]:
+        """Return the state of every requested (partition, file_id), for the orphan sweep.
+
+        A fence expired more than ``stale_fence_seconds`` ago, on a file with
+        no unfinished job, is stale: its holder stopped renewing long ago. With
+        ``drop_stale_fences`` those rows are removed first, and their holders
+        can no longer commit. Without it nothing is written, and a stale fence
+        doesn't make its file busy but sets ``stale_fence``: the answer is what
+        a removal would see, unless that fence's holder commits first.
+        Every state is then read in one statement, so a job that commits and
+        settles meanwhile is seen either running or committed, never finished
+        without its row. A file not ``busy`` there, once its stale fences are
+        removed, can't have its current chunks committed later by whoever
+        wrote them.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -79,10 +137,21 @@ class DocumentRepository(ABC):
     async def update_document(self, document_id: str, **fields: Any) -> DocumentRecord | None: ...
 
     @abstractmethod
-    async def delete_document(self, document_id: str) -> bool: ...
+    async def delete_document(self, document_id: str) -> bool:
+        """Delete one file by ``file_id``, in whichever partition holds it first.
+
+        Cancels no queue job of the file: a deployment with the queue deletes
+        through ``remove_file_from_partition``, which cancels them in its
+        transaction, so none is left to index the deleted file (#1604).
+        """
 
     @abstractmethod
-    async def delete_documents_by_partition(self, partition: str) -> int: ...
+    async def delete_documents_by_partition(self, partition: str) -> int:
+        """Delete every file of a partition, keeping the partition.
+
+        Cancels no queue job, as ``delete_document``: the partition's delete
+        (``PartitionRepository.delete_partition``) is the one that does.
+        """
 
     @abstractmethod
     async def count_documents(self, partition: str | list[str] | None = None, status: str | None = None) -> int: ...
@@ -91,8 +160,51 @@ class DocumentRepository(ABC):
     async def file_exists_in_partition(self, file_id: str, partition: str) -> bool: ...
 
     @abstractmethod
-    async def get_file_metadata(self, file_id: str, partition: str) -> dict[str, Any] | None:
+    async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
+        """The queue job whose commit wrote the file's catalog row, if one did.
+
+        A queue attempt that finds its own job id here was preceded by one
+        that committed and died before settling: it settles ``COMPLETED``
+        without indexing again (IDX_03B_SPEC R8).
+        """
+
+    async def file_revision(self, file_id: str, partition: str) -> str | None:
+        """Opaque catalog revision for detecting edits during a fenced copy."""
+        return None
+
+    @abstractmethod
+    async def get_file_metadata(
+        self, file_id: str, partition: str, *, wait_for_writer: bool = False, wait_for_insert: bool = False
+    ) -> dict[str, Any] | None:
         """Return file metadata with authoritative partition and ISO indexed_at columns."""
+        ...
+
+    @abstractmethod
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, Sequence[str]]) -> set[str]:
+        """The keys of ``sources_by_key`` that a catalog row still names.
+
+        A row names a key by its ``object_key``; a row written before the key
+        was recorded, by its ``source``, any of the values ``sources_by_key``
+        maps the key to (``ObjectStore.sources_for``). A copy made before copies got their own object names its
+        source's, so an uploaded original is only deleted once no row names it.
+        """
+        ...
+
+    @abstractmethod
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        """The distinct ``object_key`` and ``source`` pairs of a partition's files."""
+        ...
+
+    @abstractmethod
+    async def list_file_locators(
+        self, *, after: tuple[str, str] | None = None, limit: int = 1000
+    ) -> list[dict[str, str | None]]:
+        """One page of every file's ``file_id``, ``partition``, ``object_key`` and ``source``.
+
+        Ordered by file id, then partition; ``after`` is the ``(file_id,
+        partition)`` of the last row of the previous page. An empty page ends
+        the listing.
+        """
         ...
 
     @abstractmethod
@@ -121,13 +233,30 @@ class DocumentRepository(ABC):
         ...
 
     @abstractmethod
-    async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
-        """Protect a file from workspace-owned cleanup."""
+    async def mark_file_independently_indexed(
+        self, file_id: str, partition: str, *, queue_attempt: tuple[str, int, str] | None = None
+    ) -> bool:
+        """Protect a file from workspace-owned cleanup.
+
+        ``queue_attempt`` is ``(job_id, attempt, lease_owner)`` for a queue
+        worker: refused with ``FileFenceLostError``, changing nothing, unless
+        that attempt still holds the file's fence and the job.
+        """
         ...
 
     @abstractmethod
-    async def finalize_file_workspace_ownership(self, file_id: str, partition: str, workspace_ids: list[str]) -> bool:
-        """Transfer a new upload to its workspaces only if all attachments remain."""
+    async def finalize_file_workspace_ownership(
+        self,
+        file_id: str,
+        partition: str,
+        workspace_ids: list[str],
+        *,
+        queue_attempt: tuple[str, int, str] | None = None,
+    ) -> bool:
+        """Transfer a new upload to its workspaces only if all attachments remain.
+
+        ``queue_attempt``: as :meth:`mark_file_independently_indexed`.
+        """
         ...
 
     @abstractmethod
@@ -142,6 +271,7 @@ class DocumentRepository(ABC):
         content_sha256: str,
         claim_token: str,
         replace: bool = False,
+        _connection: Any | None = None,
     ) -> str | None:
         """Reserve content and return the conflicting file ID when occupied."""
         ...
@@ -181,6 +311,7 @@ class DocumentRepository(ABC):
         partition: str,
         content_sha256: str,
         claim_token: str,
+        _connection: Any | None = None,
     ) -> None: ...
 
     @abstractmethod

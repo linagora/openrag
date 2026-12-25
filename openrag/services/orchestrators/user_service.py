@@ -47,7 +47,9 @@ _MAX_DISPLAY_NAME = 255
 # Fields a caller may set via update_user. The repository accepts additional
 # fields for internal flows, so this service-level whitelist keeps token,
 # file_count, id, and created_at out of user-update payloads.
-_UPDATABLE_USER_FIELDS = frozenset({"display_name", "external_user_id", "email", "is_admin", "file_quota"})
+_UPDATABLE_USER_FIELDS = frozenset(
+    {"display_name", "external_user_id", "email", "is_admin", "file_quota", "unfinished_jobs_limit"}
+)
 
 
 class UserService:
@@ -100,7 +102,7 @@ class UserService:
                 status_code=400,
             )
         if isinstance(email, str) and email.strip() and not _EMAIL_RE.match(email.strip()):
-            raise ValidationError(f"Invalid email address: {email!r}", status_code=400)
+            raise ValidationError("Invalid email address.", status_code=400)
 
     async def _ensure_exists(self, user_id: int) -> None:
         if not await self._user_repo.user_exists(user_id):
@@ -126,6 +128,7 @@ class UserService:
             email=fields.get("email"),
             is_admin=fields.get("is_admin", False),
             file_quota=file_quota,
+            unfinished_jobs_limit=body.unfinished_jobs_limit,
         )
         logger.info("Created new user", user_id=user["id"])
         return user
@@ -151,8 +154,18 @@ class UserService:
             if user_quota < 0:
                 user_quota = float("inf")
 
-        file_count = user.get("file_count", 0)
-        pending_count = await self._job_service.get_user_pending_task_count(user.get("id"))
+        # ``users.file_count`` also holds the slots of uploads still in flight
+        # (#664), which ``pending_files`` already reports. Take them out so
+        # ``file_count`` stays the indexed files. Whatever the quota now: a
+        # user can still hold slots reserved before it was lifted. Both come
+        # from one read, so a slot consumed in between is never counted twice.
+        file_count = user.get("file_count", 0) or 0
+        user_id = user.get("id")
+        if user_id is not None:
+            indexed = await self._user_repo.count_indexed_files(user_id)
+            if indexed is not None:
+                file_count = max(indexed, 0)
+        pending_count = await self._job_service.get_user_pending_task_count(user_id)
         total = file_count + pending_count
 
         return {
@@ -286,6 +299,7 @@ class UserService:
             "is_admin": user.is_admin,
             "created_at": user.created_at.isoformat() if user.created_at else None,
             "file_quota": user.file_quota,
+            "unfinished_jobs_limit": user.unfinished_jobs_limit,
             "file_count": user.file_count,
         }
 

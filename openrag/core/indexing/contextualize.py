@@ -19,7 +19,7 @@ import logging
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 
-from tqdm.asyncio import tqdm
+from core.utils.progress import gather_with_progress
 
 from ..llm import LLM
 from ..models.chunk import Chunk
@@ -41,16 +41,17 @@ class ChunkContextualizer:
         *,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         batch_size: int = DEFAULT_BATCH_SIZE,
-        llm_semaphore: AbstractAsyncContextManager[object] | None = None,
+        llm_permit: Callable[[], AbstractAsyncContextManager[object]] | None = None,
     ):
         self._llm = llm
         self._system_prompt = system_prompt
         self._timeout = timeout_seconds
         self._batch_size = max(1, batch_size)
-        # Optional cluster-wide LLM gate, injected by the caller (e.g. the Ray
-        # "llmSemaphore"); wraps each chat call so contextualization shares the
-        # global LLM concurrency budget. No-op when not supplied.
-        self._semaphore = llm_semaphore or nullcontext()
+        # Optional LLM gate, injected by the caller: a new permit for each chat
+        # call (the Ray "llmSemaphore", or the ConcurrencyLimiter's
+        # ``llm_indexing``), so contextualization shares the indexing LLM
+        # budget. No-op when not supplied.
+        self._permit = llm_permit or nullcontext
 
     async def _generate_context(
         self,
@@ -70,7 +71,7 @@ class ChunkContextualizer:
             current_chunk_text=current_chunk.text,
             lang=lang,
         )
-        async with self._semaphore:
+        async with self._permit():
             try:
                 response = await asyncio.wait_for(self._llm.chat(messages), timeout=self._timeout)
                 context = _chat_response_text(response)
@@ -135,7 +136,7 @@ class ChunkContextualizer:
                     for i in range(start, end)
                 ]
                 contexts.extend(
-                    await tqdm.gather(
+                    await gather_with_progress(
                         *batch,
                         desc=f"Contextualizing chunks of *{filename}* [{start + 1}-{end}/{len(chunks)}]",
                     )
@@ -144,11 +145,7 @@ class ChunkContextualizer:
             return [
                 chunk.model_copy(
                     update={
-                        "text": wrap_chunk_with_context(
-                            content=chunk.text,
-                            filename=filename,
-                            chunk_context=context,
-                        ),
+                        "text": wrap_chunk_with_context(content=chunk.text, chunk_context=context),
                         "context": context,
                         "content": chunk.text,
                     }

@@ -11,10 +11,11 @@ Notable shape vs the deleted legacy module:
 * ``@app.on_event("startup"/"shutdown")`` -> single ``@asynccontextmanager``
   lifespan (FastAPI deprecated ``on_event`` in 0.105+).
 * ``ray.init`` runs inside the lifespan rather than at module load, so
-  importing this module does not touch the Ray runtime. The worker
-  bootstrap (``services.workers.bootstrap``) is imported from the
-  lifespan immediately after ``ray.init`` to create the detached worker
-  actors before the container reads from them.
+  importing this module does not touch the Ray runtime, and only with
+  ``INDEXING_BACKEND=ray`` (``uses_ray``). The worker bootstrap
+  (``services.workers.bootstrap``) runs from the lifespan immediately
+  after ``ray.init`` to create the detached worker actors before the
+  container reads from them.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import ray
 import uvicorn
 from api.cors_config import sanitize_cors_origins
 from api.dependencies.auth import require_admin
+from api.dependencies.model_limits import prime_max_model_tokens
 from api.error_handlers import register_error_handlers
 from api.middleware import (
     AuthMiddleware,
@@ -54,7 +56,6 @@ from api.routers.admin.tools import router as tools_router
 from api.routers.admin.users import router as users_router
 from api.routers.admin.workspaces import router as workspaces_router
 from api.routers.auth.oidc import router as auth_router
-from api.routers.user.chat import prime_max_model_tokens
 from api.routers.user.chat import router as openai_router
 from api.routers.user.download import router as download_router
 from api.routers.user.extract import router as extract_router
@@ -63,12 +64,12 @@ from api.routers.user.search import router as search_router
 from api.runtime_flags import WITH_CHAINLIT_UI, WITH_OPENAI_API
 from api.runtime_ui import get_grafana_url
 from core.config import load_config
+from core.config.indexing_backend import check_indexing_backend, uses_ray
 from core.utils.banner import print_startup_banner
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.providers import get_container, set_container
-from di.workers import ensure_worker_bootstrap
-from dotenv import dotenv_values
+from di.workers import ensure_worker_bootstrap, use_process_concurrency_limiter
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -87,10 +88,6 @@ settings = load_config()
 CONTAINER_STARTUP_TIMEOUT = float(
     os.getenv("OPENRAG_CONTAINER_STARTUP_TIMEOUT", max(60, settings.rdb.command_timeout * 4))
 )
-
-SHARED_ENV = os.environ.get("SHARED_ENV", None)
-env_vars = dotenv_values(SHARED_ENV) if SHARED_ENV else {}
-env_vars["PYTHONPATH"] = "/app/openrag"
 
 AUTH_TOKEN: str | None = os.getenv("AUTH_TOKEN")
 # Host port the admin UI (nginx) is published on. The container listens on :8080
@@ -163,11 +160,18 @@ def _init_ray() -> None:
         # exported but never collected. The Compose monitoring overlay
         # sets it. Like the dashboard it is unauthenticated, so it must
         # not be published on the host.
+        #
+        # The embedded cluster is this one node, so nothing outside the
+        # process needs its other ports either (GCS, raylet, agents): they
+        # listen on loopback. Ray puts the metrics port on the node's address,
+        # loopback included, so a configured metrics port, which a scraper in
+        # another container or pod must reach, keeps the default address.
         metrics_port = os.environ.get("RAY_METRICS_EXPORT_PORT", "").strip()
         ray.init(
             dashboard_host=os.environ.get("RAY_DASHBOARD_HOST", "127.0.0.1"),
             ignore_reinit_error=True,
             _metrics_export_port=int(metrics_port) if metrics_port else None,
+            _node_ip_address=None if metrics_port else "127.0.0.1",
         )
 
 
@@ -183,8 +187,11 @@ async def lifespan(app: FastAPI):
     Replaces the legacy ``@app.on_event("startup"/"shutdown")`` pair
     (deprecated since FastAPI 0.105). Order:
 
+    0. ``check_indexing_backend`` — a configuration that mixes the two
+       indexing backends stops the startup here.
     1. ``_init_ray`` (guarded by ``ray.is_initialized``) so test imports
-       can pre-initialise Ray with a custom ``runtime_env``.
+       can pre-initialise Ray with a custom ``runtime_env``. With
+       ``INDEXING_BACKEND=queue``, neither this step nor the next runs.
     2. ``services.workers.bootstrap`` — imported here (not at module
        load) so the detached worker actors are created with Ray live.
     3. ``ServiceContainer`` — best-effort, mirroring the legacy boot
@@ -197,19 +204,24 @@ async def lifespan(app: FastAPI):
        process-level singleton for callers that resolve it without a
        request; cleared on shutdown.
     """
-    if not ray.is_initialized():
-        logger.info("Startup: initializing Ray")
-        _init_ray()
-    logger.info("Startup: Ray is initialized")
+    check_indexing_backend(settings)
+    if uses_ray(settings):
+        if not ray.is_initialized():
+            logger.info("Startup: initializing Ray")
+            _init_ray()
+        logger.info("Startup: Ray is initialized")
 
-    # ``ensure_worker_bootstrap`` imports ``services.workers.bootstrap``
-    # for its side effect: creating the long-lived detached worker
-    # actors (TaskStateManager, MarkerPool, semaphores).
-    # The indirection through :mod:`di.workers` keeps API code free of
-    # direct ``services.workers`` imports.
-    logger.info("Startup: initializing worker bootstrap")
-    ensure_worker_bootstrap(settings)
-    logger.info("Startup: worker bootstrap initialized")
+        # ``ensure_worker_bootstrap`` imports ``services.workers.bootstrap``
+        # for its side effect: creating the long-lived detached worker
+        # actors (TaskStateManager, MarkerPool, semaphores).
+        # The indirection through :mod:`di.workers` keeps API code free of
+        # direct ``services.workers`` imports.
+        logger.info("Startup: initializing worker bootstrap")
+        ensure_worker_bootstrap(settings)
+        logger.info("Startup: worker bootstrap initialized")
+    else:
+        logger.info("Startup: the indexing backend is queue, Ray is not started")
+        use_process_concurrency_limiter(settings)
 
     container: ServiceContainer | None
     try:
@@ -431,6 +443,8 @@ if WITH_CHAINLIT_UI:
 
 
 if __name__ == "__main__":
+    # Before Ray Serve starts Ray: Ray Serve on with the queue is refused.
+    check_indexing_backend(settings)
     if settings.ray.serve.enable:
         from ray import serve
 

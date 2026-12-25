@@ -103,6 +103,9 @@ async def get_current_user_info(
     * `None` or not provided: Use global default quota (`DEFAULT_FILE_QUOTA` env var)
     * `<0`: Unlimited
     * `>=0`: Specific limit for this user. The value can exceed the global default quota.
+- `unfinished_jobs_limit` caps unfinished indexing jobs across all partitions, including for admins.
+  A positive integer sets the cap. A negative integer disables the user cap. Omit it or send `null`
+  to inherit the default. Zero (`0`) is rejected.
 
 **Permissions:**
 - Requires admin role
@@ -172,7 +175,11 @@ async def get_user(
 
 **Behavior:**
 - Permanently deletes the user account
-- Removes user from all partitions
+- Deletes every partition where the user has the `owner` role, with all of
+  its documents, even when other users also own it
+- The `default` partition is never deleted: the user only loses their
+  membership, and if they owned it the default admin (ID: 1) becomes its owner
+- Removes the user from all other partitions
 - Invalidates all user tokens
 
 **Response:**
@@ -248,6 +255,9 @@ async def regenerate_user_token(
     * `None` or omitted: field is not changed
     * `< 0`: Unlimited
     * `>= 0`: Specific file limit for this user
+- `unfinished_jobs_limit` caps unfinished indexing jobs across all partitions, including for admins.
+  A positive integer sets the cap. A negative integer disables the user cap. Send `null` to restore
+  the default or omit the field to keep the current setting. Zero (`0`) is rejected.
 
 Only fields explicitly provided in the request body are updated.
 Changing `external_user_id` or `is_admin` of an account managed by
@@ -264,6 +274,7 @@ Returns updated user details including:
 - `is_admin`: Updated admin status
 - `created_at`: Account creation timestamp
 - `file_quota`: File quota setting (`null` = use global default, `< 0` = unlimited)
+- `unfinished_jobs_limit` returns the user override, or `null` when the default applies.
 - `file_count`: Number of indexed files
 """,
 )

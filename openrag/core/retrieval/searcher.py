@@ -1,21 +1,15 @@
-"""Transitional port for chunk-level retrieval operations.
+"""Port for chunk-level retrieval operations.
 
-The strict ``VectorStore`` ABC in ``core/vector_stores`` is intentionally
-narrow — ``search(embedding, top_k, ...)``. Phase 5 retrievers, however,
-still go through the legacy Milvus Ray actor which exposes higher-level
-operations:
+The ``VectorStore`` ABC is deliberately narrow: ``search(embedding, top_k, ...)``.
+Retrievers need higher-level operations, which this port groups:
 
-  * search by query string (embedding done internally, plus BM25)
-  * multi-query search (one round per query, dedup at the bottom)
-  * related-chunk lookup by ``relationship_id``
-  * ancestor lookup by ``file_id`` with depth bound
+  * search by query string (the query is embedded, plus BM25 when the
+    collection is hybrid)
+  * surrounding, CSV-row, related (``relationship_id``) and ancestor
+    (``file_id``, depth-bounded) chunk lookups
 
-Defining these on a dedicated port lets the retriever depend on a clean
-interface from day one, while a small shim in ``services/storage/``
-adapts the Ray actor to it. When the god object is decomposed in Phase 7
-this port either retires (operations move to ``VectorStore`` +
-``ChunkRepository``) or evolves into the shape MilvusVectorStore exposes
-directly.
+``services.storage.vector_store_searcher.VectorStoreSearcher`` implements it
+over an embedder and the ``VectorStore``.
 
 Returns are domain ``Chunk`` objects throughout — no LangChain types
 leak across this boundary.
@@ -68,21 +62,6 @@ class RetrievalSearcher(ABC):
         ...
 
     @abstractmethod
-    async def multi_query_search(
-        self,
-        queries: list[str],
-        partition: list[str],
-        top_k_per_query: int,
-        filter: str | None = None,
-        filter_params: dict | None = None,
-        similarity_threshold: float = 0.0,
-        with_surrounding_chunks: bool = True,
-        trace: RetrievalTraceBuilder | None = None,
-    ) -> list[Chunk]:
-        """Run one similarity search per query, return the merged result."""
-        ...
-
-    @abstractmethod
     async def get_surrounding_chunks(
         self,
         chunks: list[Chunk],
@@ -103,11 +82,14 @@ class RetrievalSearcher(ABC):
         row_number: int,
         limit: int = 10,
         allowed_file_ids: list[str] | None = None,
+        table_id: str | None = None,
+        filter: str | None = None,
     ) -> list[Chunk]:
-        """Fetch every continuation chunk for one logical CSV row.
+        """Fetch every continuation chunk for one logical tabular row.
 
         ``row_number`` is the CSV record number (including its header offset),
-        not a chunk index. ``allowed_file_ids`` keeps expansion inside the same
+        not a chunk index. ``table_id`` prevents equal row numbers in separate
+        workbook sheets from becoming siblings. ``allowed_file_ids`` keeps expansion inside the same
         workspace scope as the original vector search. ``limit`` prevents one
         very wide row from consuming the entire answer context.
         """
