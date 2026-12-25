@@ -32,6 +32,7 @@ from core.utils.consts import is_internal_metadata_key
 from core.utils.logging import get_logger
 from core.utils.text import sanitize_extracted_text
 from core.vector_stores.vector_field import is_vector_field_key
+from services.storage.committed_chunks import drop_stale_rows
 
 if TYPE_CHECKING:
     from core.indexing.serializer import FileSerializer
@@ -107,6 +108,12 @@ class ConversionService:
         if not rows:
             return None
         row = rows[0]
+        # A chunk of an older version of its file, still in the store until cleanup runs, is not found:
+        # the same chunk is no longer in search or in the file's chunk listing.
+        if self._document_repo is not None and not await drop_stale_rows(
+            self._document_repo, [row], partition=row.get("partition"), file_id=row.get("file_id")
+        ):
+            return None
         return {
             "page_content": row["text"],
             "metadata": _public_chunk_metadata(row),

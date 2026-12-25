@@ -7,13 +7,18 @@
 # skipped job reports success to the required checks, while a workflow that
 # never starts leaves them pending and blocks the merge. For the same reason
 # every dependent job runs unless `changes` explicitly reported "false", so a
-# failed `changes` job runs everything instead of skipping it.
+# failed `changes` job runs everything instead of skipping it. Only pull
+# requests are filtered: pushes and merge queue runs do every job.
 name: CI
 
 on:
   push:
     branches: [main, develop]
   pull_request:
+  # A pull request in the merge queue, tested on top of develop and those ahead
+  # of it. Without this the required checks never report there and the queue
+  # drops it. It runs every job, as a push does.
+  merge_group:
 
 permissions:
   contents: read
@@ -36,7 +41,8 @@ jobs:
       ui: ${{ steps.areas.outputs.ui }}
       site: ${{ steps.areas.outputs.site }}
     steps:
-      # Pushes to main and develop run everything. On a pull request:
+      # Pushes to main and develop, and merge queue runs, run everything.
+      # On a pull request:
       #   backend  anything outside ui/, docs/ and the top-level *.md files
       #   unit     anything outside ui/ and the top-level *.md files, since
       #            unit tests read pages and env files under docs/
@@ -406,12 +412,19 @@ jobs:
           cd tests/integration/api
           OPENRAG_API_URL=http://localhost:8080 python3 -m pytest . -v --timeout=120 --tb=short
 
+      # After the suite, so a Ray that one of its requests started is seen too.
+      - name: Check that no Ray process runs and no Ray port is open
+        if: env.INDEXING_BACKEND == 'queue'
+        run: python3 tests/integration/api/api_run/scripts/check_no_ray.py
+
       - name: Show logs on failure
         if: failure()
         working-directory: tests/integration/api/api_run
         run: |
           echo "=== OpenRAG Logs ==="
           docker compose logs openrag --tail=100
+          echo "=== Queue Worker Logs ==="
+          docker compose --profile queue logs indexing-worker-cpu --tail=100
           echo "=== Mock VLLM Logs ==="
           docker compose logs mock-vllm --tail=50
           echo "=== Milvus Logs ==="
@@ -433,6 +446,23 @@ jobs:
     timeout-minutes: 20
     env:
       FILE_FENCES: postgres
+    steps: *api-tests-steps
+
+  # The same suite without Ray (#1602): the API queues the uploads in Postgres and
+  # a queue worker indexes them. Not required until INDEXING_BACKEND=queue becomes
+  # the default.
+  api-tests-queue-backend:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROFILES: queue
+      INDEXING_BACKEND: queue
+      FILE_FENCES: postgres
+      AUDIOLOADER: OpenAIAudioLoader
+      # Disposable, like the stack's other credentials: 32 zeros.
+      INDEXING_SECRETS_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
     steps: *api-tests-steps
 
   # The PostgreSQL repository tests and the Ray metrics export test, in one job:
