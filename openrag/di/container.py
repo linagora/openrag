@@ -352,12 +352,13 @@ class ServiceContainer:
         self._initialized = True
 
     def _start_queue_sweeper(self) -> None:
-        """Run the queue's sweeper in this API process (IDX_03B_SPEC section 5).
+        """Run the queue's sweeper in this process, an API's or a queue worker's.
 
-        In every API process, one round at a time across the cluster. It reads
-        and writes only queue rows (``lane IS NOT NULL``), which nothing
-        creates before 3c, so a Ray-only deployment sees a few cheap index
-        probes per round. Never blocks or fails startup.
+        One round at a time across the cluster. With ``INDEXING_BACKEND=ray``
+        it touches queue rows only (``lane IS NOT NULL``), so a Ray-only
+        deployment sees a few cheap index probes per round. With ``queue`` it
+        also fails the Ray rows a switch left unfinished. Never blocks or
+        fails startup.
         """
         try:
             # The vector store removes the chunks of jobs that ended with no

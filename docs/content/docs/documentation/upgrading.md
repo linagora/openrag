@@ -765,6 +765,75 @@ what one query needs. Otherwise those searches fail. With several embedders, a s
 whose embedder fails leaves that embedder's partitions out of the answer, with a warning
 in the log.
 
+## OpenRAG UNRELEASED: indexing without Ray
+
+Nothing changes unless you ask for it: `INDEXING_BACKEND` stays `ray`. With
+`INDEXING_BACKEND=queue`, uploads wait in the `jobs` table of PostgreSQL, queue
+workers index them, and neither the API nor the MCP server starts Ray.
+
+What differs on `queue`:
+
+- **Audio** needs a speech-to-text endpoint. The bundled Whisper runs on Ray, so
+  the API refuses to start until `AUDIOLOADER=OpenAIAudioLoader`.
+- **A PDF read by Marker or Docling** waits for a worker of its own lane,
+  `gpu-marker` or `gpu-docling`, and so does every email when `PDFLOADER` is one of
+  them. Compose has a worker for the `cpu` lane only:
+  keep `PDFLOADER=PyMuPDFLoader`, and no preset with another parser, unless you run
+  such a worker yourself (`python -m di.indexing_worker --lane gpu-marker`). The
+  `legal` and `finance` presets created at startup are such presets: they read PDFs with
+  Marker, so change their `parsing_strategy` before using them. A file whose lane has no
+  worker stays `QUEUED`, and `/ready` doesn't report it.
+- **`extractText`** refuses a PDF whose loader is Marker or Docling with
+  `409 PDF_LOADER_NEEDS_RAY`.
+- **A second replace of a file being indexed** is accepted, and the last one wins.
+  See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file).
+- **Ray Serve and Ray clusters** don't apply: the API refuses to start with
+  `ENABLE_RAY_SERVE=true` or a `RAY_ADDRESS`.
+- **LLM concurrency** is split between chat and indexing. See
+  [LLM concurrency with `INDEXING_BACKEND=queue`](#openrag-unreleased-llm-concurrency-with-indexing_backendqueue).
+
+The Helm chart does not deploy queue workers yet: keep `ray` on Kubernetes.
+
+To move a Docker Compose deployment to `queue`, from `infra/compose/`:
+
+1. Stop sending files, and wait until no indexing task is active
+   (`GET /queue/tasks?task_status=active`). A task still on Ray when Ray stops is lost: on
+   `queue` it ends `FAILED` a few minutes later, without a callback.
+2. In `.env`, set the four variables. Generate the key once, and give the same one to
+   every process:
+
+   ```sh
+   python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+   ```
+
+   ```sh
+   INDEXING_BACKEND=queue
+   FILE_FENCES=postgres
+   INDEXING_SECRETS_KEY=<the key>
+   AUDIOLOADER=OpenAIAudioLoader
+   ```
+
+3. Start the API and the worker. Name both profiles: `--profile queue` alone starts the
+   worker but leaves the API as it was, on `ray`. The worker then fails that API's tasks
+   that take over 5 minutes, even while they run, and nothing at startup warns of it.
+
+   ```sh
+   docker compose --profile "" --profile queue up -d    # GPU deployment
+   docker compose --profile cpu --profile queue up -d   # CPU deployment
+   ```
+
+4. Check that `GET /ready` lists `queue` instead of `ray`, then send a file and follow
+   its task until `COMPLETED`.
+
+To go back, stop sending files, and wait until no task is active with the worker still
+running: nothing on `ray` runs the jobs left in the queue. Then stop the worker
+(`docker compose --profile queue stop indexing-worker-cpu`), set `INDEXING_BACKEND=ray`
+and `AUDIOLOADER` as before, and run `docker compose up -d` (`docker compose --profile cpu up -d`
+on a CPU deployment). Keep `FILE_FENCES=postgres`
+and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
+count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
+callbacks. See `INDEXING_BACKEND` in `env_vars.md`.
+
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
 
 This concerns you only if you move a deployment from `INDEXING_BACKEND=ray` to
