@@ -2093,11 +2093,12 @@ class PgJobRepository(JobRepository):
             return None
         if delete_holder_id is not None:
             # A delete takes over indexing only: another delete or a
-            # metadata update keeps its fence while its lease runs, as
-            # ``FileFences.acquire_for_delete`` waits for it. Only this same
-            # delete again is let through: a metadata fence is refused
-            # whatever its holder id. Refused before any change, which the
-            # transaction's end would undo anyway.
+            # metadata update keeps its fence while its lease runs, and this one
+            # is refused at once, where ``FileFences.acquire_for_delete``, on
+            # Ray, waits for it first. Only this same delete again is let
+            # through: a metadata fence is refused whatever its holder id.
+            # Refused before any change, which the transaction's end would
+            # undo anyway.
             holder = await connection.fetchrow(
                 """
                 SELECT holder_kind FROM file_fences

@@ -436,16 +436,16 @@ jobs:
         run: |
           docker compose down -v
 
-  # The same suite with the per-file fences in Postgres (#1430). A separate job,
-  # not a matrix on api-tests: a matrix would rename that required check. Not
-  # required itself until FILE_FENCES=postgres becomes the default.
-  api-tests-postgres-fences:
+  # The same suite with the per-file fences in Ray, while FILE_FENCES still
+  # accepts it: api-tests runs the default, postgres (#1581). A separate job, not
+  # a matrix on api-tests: a matrix would rename that required check.
+  api-tests-ray-fences:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      FILE_FENCES: postgres
+      FILE_FENCES: ray
     steps: *api-tests-steps
 
   # The same suite without Ray (#1602): the API queues the uploads in Postgres and

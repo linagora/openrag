@@ -61,6 +61,7 @@ def test_wiring_gates_on_the_embedder_only_when_the_env_opts_in(monkeypatch, tmp
         _require_settings=lambda: settings,
         catalog_store=SimpleNamespace(check_health=AsyncMock()),
         vector_store=SimpleNamespace(check_health=AsyncMock()),
+        job_repo=SimpleNamespace(check_queue_readable=AsyncMock()),
         model_endpoint_repo=SimpleNamespace(discover_readiness_targets=AsyncMock()),
     )
 

@@ -218,7 +218,7 @@ loader:
   # Reject identical content inside the same partition before indexing.
   content_deduplication_enabled: true
   # ray | postgres. Where the per-file fences live; see FILE_FENCES.
-  file_fences: ray
+  file_fences: postgres
   # ray | queue. Which runtime indexes files; see INDEXING_BACKEND.
   indexing_backend: ray
 

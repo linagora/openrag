@@ -278,8 +278,8 @@ SELECT partition_name, file_id FROM files WHERE octet_length(file_id) > 191;
 ```
 
 A copy of a file gets its own original, so deleting either no longer takes the
-other's. It takes as much space as its source's, and with the default
-`FILE_FENCES=ray` neither is deleted with its file:
+other's. It takes as much space as its source's, and with `FILE_FENCES=ray`,
+the default of this release, neither is deleted with its file:
 `scripts/find_orphan_originals.py --delete` removes those no file uses. It is made
 from the source's original when the copy starts. A copy of a file uploaded with
 `SAVE_UPLOADED_FILES=false`, whose upload is deleted once indexed, gets none, and
@@ -801,6 +801,72 @@ This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
 
+## OpenRAG UNRELEASED: one operation at a time on a file
+
+`FILE_FENCES` now defaults to `postgres`; it was `ray`. A deployment that sets it
+keeps its value. With the new default:
+
+- **Uploaded files are deleted with their file.** The upload kept under
+  `SAVE_UPLOADED_FILES=true` goes when its file is deleted or replaced, when its
+  partition is deleted, and when its indexing fails. It can't be recovered. Until
+  now they all stayed. Those already left behind stay too:
+  `scripts/find_orphan_originals.py` lists them, and deletes them with `--delete`.
+  Run it as well if the API stopped soon after a partition was deleted: the uploads of a
+  partition are deleted in the background, after the answer, and that is not resumed. It
+  skips files younger than 24 hours, so run it a day later, or with `--min-age-hours 1`
+  if no job waits and no copy runs that long.
+- **A restore no longer brings the files back.** A [backup](/openrag/documentation/backup_restore/)
+  holds the catalog and the chunks, not the uploaded files. Until now these stayed when a
+  partition was deleted, so a restored partition found them again. Now search works after
+  the restore, but `/static` answers `404` and nothing is left to index again from: back up
+  `DATA_DIR`, or the bucket, too.
+- **More requests answer `409`.** A metadata update or a copy of a file that is being
+  indexed is refused; it was accepted, and could lose the update. With
+  `INDEXING_BACKEND=ray`, a replace of such a file is refused too, since it could mix two
+  versions of the file; with `queue`, it is accepted and the last one wins, unless it is
+  identical to one not finished yet. A client has to retry once the other operation has ended.
+- **A delete can wait**, for up to 60 s, while the same file is being deleted or
+  updated, then answers `409`. With `INDEXING_BACKEND=queue` it answers `409` at once.
+- **A restart can hold a file for up to 2 minutes.** When Ray stops in the middle of an
+  indexing task, a metadata update of that file answers `409` until the task's fence
+  expires.
+- **A delete, metadata update or copy can answer `503 FILE_FENCE_UNAVAILABLE`** when
+  PostgreSQL stops answering while it runs. Retry it once PostgreSQL is back.
+
+See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file)
+for every case and its code. To keep the previous behavior for now, set
+`FILE_FENCES=ray` before the upgrade, everywhere the next paragraph says.
+
+Every API replica, the MCP server and the Ray nodes must use the same value. A replica on
+`ray` doesn't take the fences, so the others can't hold back what it does to a file. An
+indexer worker reads the value on its own node: on `postgres` under an API on `ray`, it
+still deletes the original of a replaced file and the upload of a failed one, even if a
+copy is being made from it. The chart gives the Ray pods the same setting as the API, but a
+running pod keeps its old one until it is
+[recreated](#openrag-235-on-kubernetes-recreate-the-ray-pods). On an external cluster, set
+the variable on its nodes and restart them.
+
+With Ray inside the OpenRAG pod or container, the default, the old release stops before the
+new one starts and there is nothing to do. On a shared Ray cluster, a rolling upgrade runs
+both values side by side, even with one replica: stop the clients that upload, replace,
+delete, update or copy files, wait until no indexing task is active
+(`GET /queue/tasks?task_status=active&limit=1` with an admin's token returns no task),
+upgrade every replica, then start them again. Another user sees only their own tasks, and
+without `limit` the list can miss tasks when PostgreSQL can't be read, where with it the
+request answers `503`. Search and chat can go on. Do the same to change `FILE_FENCES` later,
+in either direction.
+
+Ray pods or nodes that weren't replaced keep the value they started with. After this upgrade,
+that only leaves files behind: the upload of a file whose indexing fails, and the original of a
+file that is replaced. From `postgres` back to `ray`, replace them before the clients start
+again: their indexer workers would delete originals under an API that takes no fences.
+
+**Rolling back to 2.3.8** changes the value too, since its default is `ray`, and the workers
+of this release would go on deleting files under an API that takes no fences. Set
+`FILE_FENCES=postgres` on 2.3.8 before the rollback: it accepts it and behaves the same,
+although its documentation calls it not yet meant for production. Otherwise pause the file
+operations as above, and replace the Ray pods or nodes.
+
 ## OpenRAG UNRELEASED: indexing without Ray
 
 Nothing changes unless you ask for it: `INDEXING_BACKEND` stays `ray`. With
@@ -832,9 +898,13 @@ The Helm chart does not deploy queue workers yet: keep `ray` on Kubernetes.
 
 To move a Docker Compose deployment to `queue`, from `infra/compose/`:
 
-1. Stop sending files, and wait until no indexing task is active
-   (`GET /queue/tasks?task_status=active`). A task still on Ray when Ray stops is lost: on
-   `queue` it ends `FAILED` a few minutes later, without a callback.
+1. Stop sending files, and wait until no indexing task is active:
+   `GET /queue/tasks?task_status=active&limit=1`, with an admin's token (another user sees
+   only their own tasks), returns no task. Keep `limit`: without it, the list can miss
+   tasks when PostgreSQL can't be read, where with it the request answers `503`. A task
+   still on Ray when Ray stops is lost: on `queue` it ends `FAILED` a few minutes later,
+   without a callback. Then wait another minute: a task counts as finished just before its
+   callback is sent.
 2. In `.env`, set the four variables. Generate the key once, and give the same one to
    every process:
 
@@ -865,8 +935,8 @@ To go back, stop sending files, and wait until no task is active with the worker
 running: nothing on `ray` runs the jobs left in the queue. Then stop the worker
 (`docker compose --profile queue stop indexing-worker-cpu`), set `INDEXING_BACKEND=ray`
 and `AUDIOLOADER` as before, and run `docker compose up -d` (`docker compose --profile cpu up -d`
-on a CPU deployment). Keep `FILE_FENCES=postgres`
-and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
+on a CPU deployment). Leave `FILE_FENCES` on
+`postgres`, and keep `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
 count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
 callbacks. See `INDEXING_BACKEND` in `env_vars.md`.
 

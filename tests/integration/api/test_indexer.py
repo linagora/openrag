@@ -896,11 +896,11 @@ class TestTaskCancellation:
 
 
 @pytest.mark.skipif(
-    os.environ.get("FILE_FENCES", "ray") != "postgres" or os.environ.get("INDEXING_BACKEND") == "queue",
+    os.environ.get("FILE_FENCES", "postgres") != "postgres" or os.environ.get("INDEXING_BACKEND") == "queue",
     reason="Postgres file fences on the Ray path only (#1430)",
 )
 class TestPostgresFileFences:
-    """Run by the api-tests-postgres-fences job, where it fails if FILE_FENCES never reached the API.
+    """Run by the api-tests job, on the default FILE_FENCES; api-tests-ray-fences skips it.
 
     On ``queue`` a replace of a file being indexed is accepted (``TestQueueReplace``).
     """

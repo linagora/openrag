@@ -207,10 +207,11 @@ class LoaderConfig(ConfigMixin):
     # embedding, and storage. The upload hash is calculated while streaming the
     # file to disk, so this does not add a second read for HTTP uploads.
     content_deduplication_enabled: bool = True
-    # Where the per-file fences live (#1430). ``ray``: the TaskStateManager
-    # fences only, as before. ``postgres``: a Postgres fence too, which also
-    # covers a replace and refuses a catalog write whose fence was taken.
-    file_fences: Literal["ray", "postgres"] = "ray"
+    # Where the per-file fences live (#1430). ``postgres``: a fence in Postgres,
+    # which also covers a replace, refuses a catalog write whose fence was taken,
+    # and lets an upload be deleted with its file. ``ray``: the TaskStateManager
+    # fences only, as before it became the default (#1581).
+    file_fences: Literal["ray", "postgres"] = "postgres"
     # Which runtime indexes files (#1582, #1598). ``ray``: the Ray worker
     # actors, as before. ``queue``: jobs in Postgres run by queue workers, and
     # no process starts or joins Ray (#1602). Read once at startup: changing it
