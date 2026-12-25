@@ -274,16 +274,18 @@ the chart is a new patch version.
 - **`appVersion`** — the OpenRag release the chart deploys. Only a release bump moves it.
 
 `.github/workflows/helm.yaml` packages and pushes to `oci://ghcr.io/linagora/openrag-stack` on every
-push to `main` or `develop` that touches `infra/charts/**`.
+push to `main` or `develop` that touches `infra/charts/**`. Manual runs can publish only from
+those same two branches.
 
-- From `main` it publishes `version` as it is. OCI tags are mutable, so pushing a `version` that is
-  already published silently changes a chart someone has pinned, with different content underneath.
+- From `main` it checks out the triggering commit (`github.sha`) and publishes its `version` as is.
+  OCI tags are mutable, so reusing a published `version` silently changes the contents of a chart
+  someone has pinned.
   `main` only takes release and hotfix merges, and each brings a bump above the `version` already
   there, so that can't happen.
-- From `develop` it publishes the next patch with `-dev`: `0.7.16-dev` while `Chart.yaml` says
-  `0.7.15`. Every such push overwrites that tag, by design, and it sorts above the last release.
-  These runs go one at a time, and a newer one replaces a queued older one, so the tag always ends
-  up on the newest chart.
+- From `develop` the publishing jobs run one at a time. Each job checks out the tip of `develop`
+  when it starts. This keeps an older run from rolling back the shared tag if the branch checks
+  finish out of push order. The job publishes the next patch with `-dev`, such as `0.7.16-dev`
+  while `Chart.yaml` says `0.7.15`. This tag is overwritten by design and sorts above the last release.
   A bump in a feature PR would protect nothing there. It would only use up a number that a hotfix
   may need ([Choosing the number](#choosing-the-number)).
 
