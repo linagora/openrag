@@ -9,6 +9,8 @@ Ray actor lookup fails the test.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 from core.config.infrastructure import VectorDBConfig
@@ -111,6 +113,47 @@ async def test_an_upload_is_queued_indexed_by_a_worker_reported_then_deleted(
 
     assert await container.document_repo.get_file_metadata("note", PARTITION) is None
     assert {"partition": PARTITION, "file_id": "note"}.items() <= runtime.vectors.deleted_filters[-1].items()
+
+
+async def test_a_replace_sent_while_another_runs_does_not_put_its_values_back(
+    postgres_store, test_rdb_config, container, runtime
+):
+    """Andy on #1748: the kept metadata is read when the second replace runs, never when it is sent."""
+    user_id = await _create_user(postgres_store, file_quota=10)
+    await container.partition_service.create_partition(PARTITION, user_id=user_id)
+
+    async def send(content: bytes, *, replace: bool, **metadata: str) -> str:
+        key = object_keys.upload_key(object_keys.new_upload_id(), ".txt")
+        stored = await container.upload_store.put_bytes(key, content)
+        return await container.indexing_service.add_file(
+            file_path=container.upload_store.source_for(key),
+            file_id="note",
+            partition=PARTITION,
+            metadata=metadata,
+            sanitized_filename="note.txt",
+            original_filename="note.txt",
+            user={"id": user_id, "is_admin": False},
+            file_size=stored.size,
+            content_sha256=stored.sha256,
+            object_key=key,
+            replace=replace,
+        )
+
+    async with _running(_worker(postgres_store, test_rdb_config, runtime, _Sender())):
+        original = await send(b"v1", replace=False, title="Draft", team="finance")
+        await _until(lambda: _completed(container, original))
+
+        release = runtime.parser.blocking().release
+        runtime.parser.started.clear()
+        first = await send(b"v2", replace=True, title="Final")
+        await asyncio.wait_for(runtime.parser.started.wait(), 10)  # it runs, holding the file
+        second = await send(b"v3", replace=True, note="third")
+        release.set()
+        await _until(lambda: _completed(container, second))
+
+    assert await _completed(container, first)
+    stored = await container.document_repo.get_file_metadata("note", PARTITION)
+    assert (stored["title"], stored["team"], stored["note"]) == ("Final", "finance", "third")
 
 
 async def _reported_states(container: ServiceContainer, task_id: str) -> tuple[str, str]:
