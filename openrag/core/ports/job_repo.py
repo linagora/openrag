@@ -457,6 +457,20 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
+    async def drop_ray_callbacks_for(self, partition: str, file_id: str | None = None) -> int:
+        """Drop the kept callbacks, owed or not, of a deleted file's Ray tasks (``file_id=None``: a partition's).
+
+        A delete of the file (``DELETE`` of the file) or of its partition sends
+        no callback, best effort. It runs this before and after cancelling the
+        tasks, under the fence or the partition lock that refuses new ones:
+        whatever a task's settle then records
+        (``upsert_job(owes_failure_callback=True)``) finds no URL to owe,
+        whichever way the delete reached the task. Callbacks already owed and
+        not yet claimed go too. Queue jobs are left alone: their cancel already
+        sends nothing. Returns how many rows kept one.
+        """
+
+    @abstractmethod
     async def count_unserved_queue_jobs(self) -> int:
         """Queue jobs waiting in a lane, which a Ray backend never claims.
 

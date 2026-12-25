@@ -756,6 +756,11 @@ class WorkerDispatcher(FileOperations):
                     raise
 
     async def _delete_file_with_fence(self, *, file_id: str, partition: str) -> None:
+        # A file's delete sends no callback for its tasks (#1535), best
+        # effort. Before the cancel too: it can
+        # itself fail a stale ref-less task, whose settle would owe the kept
+        # callback, and a sweeper could claim it before a drop after the cancel.
+        await self._drop_ray_callbacks(partition=partition, file_id=file_id)
         cancelled = await cancel_active_indexing_tasks(
             self._tsm,
             partition=partition,
@@ -764,8 +769,31 @@ class WorkerDispatcher(FileOperations):
         )
         if cancelled:
             logger.info("Cancelled active indexing tasks before deleting file", file_id=file_id, partition=partition)
+        # Again for one a dispatch admitted before the fence kept since: the
+        # fence refuses any later one.
+        await self._drop_ray_callbacks(partition=partition, file_id=file_id)
 
         await self._delete_storage(file_id=file_id, partition=partition)
+
+    async def _drop_ray_callbacks(self, *, partition: str, file_id: str) -> None:
+        """Drop the file's kept callbacks. Best-effort like ``_record_job``: history must never fail a delete."""
+        if self._job_repo is None:
+            return
+        # On a pool connection of its own: neither fence holds one across the
+        # delete (the Postgres fence is a leased row, the other the actor's).
+        try:
+            dropped = await self._job_repo.drop_ray_callbacks_for(partition, file_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to drop a deleted file's kept indexing callbacks",
+                file_id=file_id,
+                partition=partition,
+                error_type=type(exc).__name__,
+            )
+            return
+        logger.debug(
+            "Dropped a deleted file's kept indexing callbacks", file_id=file_id, partition=partition, count=dropped
+        )
 
     async def _record_job(
         self,

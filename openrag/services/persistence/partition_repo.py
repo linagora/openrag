@@ -27,6 +27,7 @@ from core.utils.exceptions import NotFoundError, ServiceUnavailableError, Valida
 from core.utils.logging import get_logger
 from services.persistence.document_repo import fetch_partition_originals
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.job_repo import drop_ray_callbacks_on_conn
 from services.persistence.queue_cancel import cancel_queue_jobs_on
 
 if TYPE_CHECKING:
@@ -153,6 +154,9 @@ class _PartitionOperationGuard:
 
     async def list_partition_originals(self, name: str) -> list[dict[str, str | None]]:
         return await fetch_partition_originals(self._conn, name)
+
+    async def drop_ray_callbacks(self, name: str) -> int:
+        return await drop_ray_callbacks_on_conn(self._conn, name)
 
 
 @dataclass(eq=False)

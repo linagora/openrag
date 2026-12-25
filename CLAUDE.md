@@ -411,7 +411,15 @@ still `QUEUED`, else `unexpected`, as a dead worker: the file may have killed it
 nothing: its `error_reason` is `STALE_REFLESS_DELETED_TASK_REASON`, the error stays the one fencing
 keys on) mark it `callback_due` in the statement that fails the task. Only those: a worker from an
 earlier release doesn't drop the kept callback before sending its own, so owing it on every
-`FAILED` settle would notify twice.
+`FAILED` settle would notify twice. That reason alone doesn't keep a delete from owing the callback: the delete's own
+cancel can expire a stale ref-less task without recording it, and the tracker may settle a snapshot
+taken before. So the file delete (`DELETE` of the file, `_delete_file_with_fence`) and the partition
+delete (`_delete_partition_locked`) also drop the kept callbacks, owed or not, of the file's or
+partition's Ray rows (`drop_ray_callbacks_for`), before and after the cancel, under the fence or the
+partition operation lock that admits no new upload; best effort, like the other history writes. The
+partition delete runs it on the lock's own connection (`_PartitionOperationGuard.drop_ray_callbacks`,
+SQL in `drop_ray_callbacks_on_conn`): a second pool connection while that one is held could wait for
+ever. The workspace delete's orphan file delete (`keep_files=false`) cancels no task and drops nothing.
 `services/workers/ray_failure_callbacks.py`, run by the tracker's reconcile and the queue sweeper,
 claims each once (`claim_ray_failure_callbacks`, which drops the URL and token, oldest first, on the
 partial index `ix_jobs_ray_callback`) and sends it. The claim drops unsent a callback owed for over

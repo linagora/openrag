@@ -277,6 +277,32 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
+async def drop_ray_callbacks_on_conn(
+    conn: asyncpg.Connection | asyncpg.Pool, partition: str, file_id: str | None = None
+) -> int:
+    """``JobRepository.drop_ray_callbacks_for`` on *conn*.
+
+    A partition delete runs it on the connection holding the partition's
+    operation lock: another from the pool, while that one is held, could wait
+    for ever.
+    """
+    dropped = await conn.fetch(
+        """
+        UPDATE jobs
+           SET payload = payload - ARRAY['callback_url', 'callback_token_encrypted',
+                                         'callback_metadata', 'callback_due']
+         WHERE partition = $1 AND ($2::text IS NULL OR file_id = $2)
+           AND lane IS NULL
+           AND payload ?| ARRAY['callback_url', 'callback_token_encrypted',
+                                'callback_metadata', 'callback_due']
+        RETURNING 1
+        """,
+        partition,
+        file_id,
+    )
+    return len(dropped)
+
+
 #: The fewest pool connections a queue worker's vector write guard works with:
 #: one held by each write, and one left for the worker's claims and reports.
 MIN_VECTOR_WRITE_POOL_SIZE = 2
@@ -2790,6 +2816,9 @@ class PgJobRepository(JobRepository):
             job_id,
         )
         return dropped is not None
+
+    async def drop_ray_callbacks_for(self, partition: str, file_id: str | None = None) -> int:
+        return await drop_ray_callbacks_on_conn(self.pool, partition, file_id)
 
     async def upsert_job(self, job: IndexationJob, *, owes_failure_callback: bool = False) -> IndexationJob:
         if job.lane is not None:

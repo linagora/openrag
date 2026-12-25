@@ -715,3 +715,16 @@ async def test_drop_ray_callback_takes_the_kept_callback_and_any_claim_on_it():
     assert "'callback_metadata', 'callback_due']" in query
     assert "lane IS NULL" in query
     assert params == ("task-1",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_id", ["file-1", None])
+async def test_drop_ray_callbacks_for_takes_a_deleted_files_or_partitions_kept_callbacks(file_id):
+    pool = _FakePool(fetch=[{"?column?": 1}, {"?column?": 1}])
+
+    assert await _repo(pool).drop_ray_callbacks_for("tenant-a", file_id) == 2
+
+    query, params = pool.calls[0]
+    assert "'callback_metadata', 'callback_due']" in query
+    assert "lane IS NULL" in query and "$2::text IS NULL OR file_id = $2" in query
+    assert params == ("tenant-a", file_id)

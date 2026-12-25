@@ -4967,3 +4967,100 @@ async def test_a_replace_whose_file_is_deleted_once_admitted_never_reaches_the_c
     repo.remove_file_from_partition.assert_awaited_once_with(file_id="file-1", partition="tenant-a")
     pool.submit.remote.assert_not_awaited()
     assert await manager.get_state("task-1") == "FAILED"
+
+
+class _DroppingJobRepo(_JobRepoSpy):
+    """Records each drop of a file's kept callbacks, in the order of the delete's steps."""
+
+    def __init__(self, events: list[str], *, drop_error: Exception | None = None):
+        super().__init__()
+        self.events = events
+        self.drops: list[tuple[str, str | None]] = []
+        self._drop_error = drop_error
+
+    async def drop_ray_callbacks_for(self, partition, file_id=None):
+        self.drops.append((partition, file_id))
+        self.events.append("drop")
+        if self._drop_error is not None:
+            raise self._drop_error
+        return 1
+
+
+def _recording_delete(monkeypatch, events: list[str], jobs) -> Any:
+    """A dispatcher whose delete records its fences, its cancel, its drops and its row delete in *events*."""
+    import services.workers.dispatcher as module
+
+    async def cancel(_tsm, *, partition, file_id, timeout):
+        events.append("cancel")
+        return 0
+
+    def recording(name: str, result: Any = None) -> MagicMock:
+        return _remote_mock_with(lambda **_: events.append(name) or result)
+
+    monkeypatch.setattr(module, "cancel_active_indexing_tasks", cancel)
+    tsm = _task_state_manager()
+    tsm.begin_file_delete = recording("begin_file_delete")
+    tsm.end_file_delete = recording("end_file_delete")
+    dispatcher = _dispatcher_with_job_repo(tsm, jobs)
+    fences = dispatcher._file_fences
+    acquire, release = fences.acquire_for_delete, fences.release
+
+    async def acquire_for_delete(**kwargs):
+        events.append("acquire_fence")
+        return await acquire(**kwargs)
+
+    async def release_fence(**kwargs):
+        events.append("release_fence")
+        return await release(**kwargs)
+
+    fences.acquire_for_delete, fences.release = acquire_for_delete, release_fence
+    dispatcher._document_repo.remove_file_from_partition = AsyncMock(side_effect=lambda *a, **k: events.append("row"))
+    return dispatcher
+
+
+def _remote_mock_with(side_effect) -> MagicMock:
+    method = MagicMock()
+    method.remote = AsyncMock(side_effect=side_effect)
+    return method
+
+
+# Both fences are held from before the first drop to after the second.
+_FENCED_DELETE = [
+    "begin_file_delete",
+    "acquire_fence",
+    "drop",
+    "cancel",
+    "drop",
+    "row",
+    "release_fence",
+    "end_file_delete",
+]
+
+
+@pytest.mark.asyncio
+async def test_delete_file_drops_the_files_kept_callbacks_around_the_cancel(monkeypatch) -> None:
+    """A file's delete sends no callback for its tasks (#1535), whatever the cancel did to them: inside both fences."""
+    events: list[str] = []
+    jobs = _DroppingJobRepo(events)
+    dispatcher = _recording_delete(monkeypatch, events, jobs)
+
+    await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert events == _FENCED_DELETE
+    assert jobs.drops == [("tenant-a", "file-1"), ("tenant-a", "file-1")]
+
+
+@pytest.mark.asyncio
+async def test_delete_file_still_deletes_when_dropping_its_callbacks_fails(monkeypatch) -> None:
+    """Best effort, like every job-history write: the delete must not fail on it."""
+    events: list[str] = []
+    dispatcher = _recording_delete(
+        monkeypatch, events, _DroppingJobRepo(events, drop_error=RuntimeError("postgres is down"))
+    )
+
+    with patch("services.workers.dispatcher.logger") as mock_logger:
+        await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert events == _FENCED_DELETE
+    warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
+    assert warnings.count("Failed to drop a deleted file's kept indexing callbacks") == 2

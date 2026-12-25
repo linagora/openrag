@@ -407,3 +407,82 @@ async def test_the_claims_index_is_built_with_the_claims_predicate(postgres_stor
 
     assert "(completed_at, id)" in definition
     assert "WHERE ((lane IS NULL) AND (payload ? 'callback_url'::text))" in definition
+
+
+_CALLBACK_KEYS = {"callback_url", "callback_token_encrypted", "callback_metadata", "callback_due"}
+
+
+async def test_a_deleted_files_task_settled_as_owing_its_callback_after_the_delete_sends_nothing(
+    postgres_store, callback_key
+):
+    """The delete drops the kept callback, so the settle it then causes has none to owe.
+
+    As when the delete's own cancel failed a stale ref-less task without
+    recording why: the tracker settles it with ``owes_failure_callback``, its row
+    still ``QUEUED``. Another file of the partition keeps its own.
+    """
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _kept_ray_job(postgres_store, "ray-1", status=DocumentStatus.QUEUED)
+    await _kept_ray_job(postgres_store, "ray-2", status=DocumentStatus.QUEUED)
+    before = await _payload(postgres_store, "ray-2")
+
+    assert await postgres_store.job_repo.drop_ray_callbacks_for(PARTITION, "file-ray-1") == 1
+    assert not _CALLBACK_KEYS & set(await _payload(postgres_store, "ray-1"))
+    assert await _payload(postgres_store, "ray-2") == before
+
+    await _settle_failed(postgres_store, "ray-1", owed=True)
+    await _settle_failed(postgres_store, "ray-2", owed=True)
+
+    row = await postgres_store.pool.fetchrow("SELECT status, payload FROM jobs WHERE id = 'ray-1'")
+    assert row["status"] == "FAILED" and not _CALLBACK_KEYS & set(row["payload"])
+    assert [callback.job_id for callback in await _claim_callbacks(postgres_store)] == ["ray-2"]
+    # Nothing left to drop, nothing to claim.
+    assert await postgres_store.job_repo.drop_ray_callbacks_for(PARTITION, "file-ray-1") == 0
+    assert await _claim_callbacks(postgres_store) == []
+
+
+async def test_a_deleted_partition_drops_its_ray_callbacks_owed_or_not_and_no_one_elses(postgres_store, callback_key):
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _kept_ray_job(postgres_store, "ray-1")
+    await _kept_ray_job(postgres_store, "ray-owed")
+    await _orphan_all(postgres_store)  # both owed now
+    await _kept_ray_job(postgres_store, "ray-running")
+    user_id = await _create_user(postgres_store, file_quota=50)
+    queued = await _enqueue(
+        postgres_store,
+        IndexationJob(id="job-1", partition=PARTITION, user_id=user_id, lane="cpu", object_key="uploads/file-1"),
+        callback=True,
+    )
+    queued_before = await _payload(postgres_store, queued.id)
+    await postgres_store.job_repo.upsert_job(
+        IndexationJob(id="ray-other", partition="other", file_id="file-ray-1", status=DocumentStatus.SERIALIZING)
+    )
+    assert await postgres_store.job_repo.record_ray_callback(
+        "ray-other", callback_url=CALLBACK_URL, callback_token=None, metadata={}
+    )
+
+    assert await postgres_store.job_repo.drop_ray_callbacks_for(PARTITION) == 3
+
+    for job_id in ("ray-1", "ray-owed", "ray-running"):
+        assert not _CALLBACK_KEYS & set(await _payload(postgres_store, job_id))
+    # A queue job's callback is its own (its cancel sends nothing), and another partition's file is another file.
+    assert await _payload(postgres_store, queued.id) == queued_before
+    assert (await _payload(postgres_store, "ray-other"))["callback_url"] == CALLBACK_URL
+    assert await _claim_callbacks(postgres_store) == []
+
+
+async def test_a_partition_delete_drops_its_callbacks_on_the_connection_its_lock_holds(postgres_store, callback_key):
+    """With every other pool connection taken, the drop still runs: it waits for none."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _kept_ray_job(postgres_store, "ray-1")
+    pool = postgres_store.pool
+
+    async with postgres_store.partition_repo.partition_operation_lock(PARTITION) as operation:
+        held = [await pool.acquire() for _ in range(pool.get_max_size() - 1)]
+        try:
+            assert await asyncio.wait_for(operation.drop_ray_callbacks(PARTITION), timeout=5) == 1
+        finally:
+            for conn in held:
+                await pool.release(conn)
+
+    assert not _CALLBACK_KEYS & set(await _payload(postgres_store, "ray-1"))

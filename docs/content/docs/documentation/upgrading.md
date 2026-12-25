@@ -847,7 +847,8 @@ On Ray, a task that a restart of OpenRAG interrupts (an out-of-memory kill, a
 lost node, a redeploy) now gets its `"error"` callback, as a task that fails
 on its own does. So does one that no worker ever picked up (its submission
 never reached a worker, or the worker it waited for was lost before starting
-it), except one failed by a delete, which sends nothing. Until now such a
+it), except, best effort, one whose file or partition gets a `DELETE`, even
+one that then fails, before its callback goes out. Until now such a
 task was only marked failed in the jobs view, and a
 client waiting on its `callback_url` was never told. The callback comes once
 the completion tracker notices the task has no worker left, up to a few
@@ -855,6 +856,10 @@ minutes later. Its `error_code` depends on how far the task got:
 
 - `interrupted`, with `retryable` `true`, for a task still queued: as far as
   OpenRAG knows, no worker had started it, so the client can send it again.
+  That a worker started is recorded best effort: if Postgres was unreachable
+  when the worker started, a task that killed its worker can rarely be
+  reported `interrupted`. Treat a file that fails again after a resend as
+  `unexpected`.
 - `unexpected`, with `retryable` `false`, for a task a worker had started, as
   for a worker that died: the file may be what killed it (an out-of-memory
   kill, most of all), so it is not known to be safe to send again unchanged.
@@ -868,7 +873,11 @@ gets the same callback with `dependency_unavailable`, `retryable` `true`.
 Such a callback goes out within an hour of the failure or not at all: one
 still owed after that (the completion tracker was down that long) is dropped
 unsent, as stale. None goes out either when the same file was uploaded again
-since: the newer upload's task tells the client how the file ended.
+before the callback is sent: the newer upload's task tells the client how the
+file ended. A callback names the file, not the task: one sent just as the file
+is uploaded again can arrive after that upload was accepted. Put your own
+identifier in the upload metadata (the callback echoes it) or poll the task to
+tell them apart.
 
 Rarely, a task gets two callbacks: an `"error"` then its own `"success"`, when
 the task was still running after all (its worker survived, or with
@@ -889,8 +898,14 @@ actor, whose environment it reads). Without the key the callback goes without
 its token, and each API process logs a warning the first time an upload passes
 a `callback_token`. A target that requires the token then refuses it, so set
 the key if your clients pass one; see
-[`INDEXING_SECRETS_KEY`](/openrag/documentation/env_vars). Tasks dispatched
-before the upgrade have no callback kept and still send none if a restart
+[`INDEXING_SECRETS_KEY`](/openrag/documentation/env_vars). The URL is stored
+unencrypted, as a queue job's is: only the token is encrypted. A URL carrying a
+credential (a signed query, a user and password) can be read in `jobs.payload`
+while the task runs. The settle with its worker's report drops it at once; one
+owed or left over waits for the next claim by the completion tracker or the
+queue sweeper, about an hour at most. A backup taken meanwhile keeps it for as
+long as the backup. Tasks
+dispatched before the upgrade have no callback kept and still send none if a restart
 interrupts them.
 
 On a Ray cluster that outlives the upgrade (`RAY_ADDRESS`, or a Kubernetes
@@ -902,9 +917,13 @@ still get a second callback after a restart, and one that settles without its
 task-state record keeps its callback URL and token in the row, never sent,
 until an hour after it settled, when the tracker drops them.
 
-After a rollback to an earlier release, the URLs and tokens kept in the rows
-stay until the next upgrade drops them, or until the 30-day purge of the job
-history; the callbacks still owed then that are older than an hour are
+After a rollback to an earlier release, on a Ray cluster that outlives it, the
+earlier API keeps this release's detached `TaskCompletionTracker`, which keeps
+sending the callbacks still owed from before the rollback, within their hour,
+and drops the URLs and tokens left on a row an hour after it settled. Where Ray
+restarts with the rollback, the URLs and tokens kept in the rows stay until the
+next upgrade drops them, or until the 30-day purge of the job history deletes
+the rows; the callbacks still owed then that are older than an hour are
 dropped, not sent late.
 
 One migration: it adds the partial index `ix_jobs_ray_callback` on

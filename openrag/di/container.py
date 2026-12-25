@@ -636,6 +636,7 @@ class ServiceContainer:
                 prompt_repo=self.prompt_repo,
                 topic_tag_repo=self.topic_tag_repo,
                 originals_cleaner=self.originals_cleaner,
+                job_repo=self.job_repo,
             )
         return self._partition_service
 

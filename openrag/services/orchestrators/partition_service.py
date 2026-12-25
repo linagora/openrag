@@ -62,6 +62,7 @@ from services.workers.task_cancellation import cancel_active_indexing_tasks, cou
 if TYPE_CHECKING:
     from core.config.root import Settings
     from core.ports.document_repo import DocumentRepository
+    from core.ports.job_repo import JobRepository
     from core.ports.partition_membership_repo import PartitionMembershipRepository
     from core.ports.partition_repo import PartitionRepository
     from core.ports.user_repo import UserRepository
@@ -114,6 +115,7 @@ class PartitionService:
         prompt_repo: Any = None,
         topic_tag_repo: Any = None,
         originals_cleaner: OriginalsCleaner | None = None,
+        job_repo: JobRepository | None = None,
     ) -> None:
         """Wire the repositories and optional collaborators used by every method."""
         self._partition_repo = partition_repo
@@ -132,6 +134,8 @@ class PartitionService:
         self._task_cancel_timeout = task_cancel_timeout
         self._partition_locks: dict[str, asyncio.Lock] = {}
         self._originals_cleaner = originals_cleaner
+        # With Ray: drops the kept callbacks of the tasks a delete cancels (#1535).
+        self._job_repo = job_repo
         # Held so a running cleanup isn't garbage-collected before it ends.
         self._original_cleanups: set[asyncio.Task[int]] = set()
 
@@ -523,6 +527,32 @@ class PartitionService:
         async with self._partition_operation_lock(partition) as operation:
             await self._delete_partition_locked(partition, operation=operation)
 
+    async def _drop_ray_callbacks(self, partition: str, *, operation: Any = None) -> None:
+        """Drop the partition's kept callbacks. Best-effort: history must never fail a delete.
+
+        On the operation lock's connection when there is one: another from the
+        pool, while that one is held, could wait for ever. An operation that
+        can't drop them drops none.
+        """
+        if operation is not None:
+            drop = getattr(operation, "drop_ray_callbacks", None)
+        elif self._job_repo is not None:
+            drop = self._job_repo.drop_ray_callbacks_for
+        else:
+            drop = None
+        if drop is None:
+            return
+        try:
+            dropped = await drop(partition)
+        except Exception as exc:
+            logger.warning(
+                "Failed to drop a deleted partition's kept indexing callbacks",
+                partition=partition,
+                error_type=type(exc).__name__,
+            )
+            return
+        logger.debug("Dropped a deleted partition's kept indexing callbacks", partition=partition, count=dropped)
+
     async def _delete_partition_locked(self, partition: str, *, operation: Any = None) -> None:
         await self._ensure_partition_for_operation(partition, operation=operation)
         if partition == DEFAULT_PARTITION_NAME:
@@ -534,6 +564,11 @@ class PartitionService:
         if task_state_manager is None and self._task_state_manager_factory is not None:
             task_state_manager = self._task_state_manager_factory()
         if task_state_manager is not None:
+            # A partition's delete sends no callback for its tasks (#1535),
+            # best effort. Before the cancel too, which can itself fail a stale
+            # ref-less task whose settle would owe it; the operation lock keeps
+            # any new upload out meanwhile.
+            await self._drop_ray_callbacks(partition, operation=operation)
             cancelled = await cancel_active_indexing_tasks(
                 task_state_manager,
                 partition=partition,
@@ -541,6 +576,7 @@ class PartitionService:
             )
             if cancelled:
                 logger.info("Cancelled active indexing tasks before deleting partition", partition=partition)
+            await self._drop_ray_callbacks(partition, operation=operation)
 
         # The shared Milvus collection is created lazily on the first insert
         # system-wide, so on a fresh stack (nothing ever indexed) it doesn't

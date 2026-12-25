@@ -212,7 +212,7 @@ later, with a backoff. When it is `false`, don't resend it as it is.
 | `quota_exceeded` | The user's file quota is reached: free some first | `false` |
 | `not_found` | The partition or the document is gone | `false` |
 | `transient` | The database rolled the work back for a conflict with another write (a serialization failure, a deadlock, a lock or statement timeout). Nothing is wrong with the file | `true` |
-| `interrupted` | Since UNRELEASED: the task was still queued when a restart of OpenRAG, or the loss of the worker it waited for, ended it: as far as OpenRAG knows, no worker had started it, so the same request can succeed when sent again | `true` |
+| `interrupted` | Since UNRELEASED: the task was still queued when a restart of OpenRAG, or the loss of the worker it waited for, ended it: as far as OpenRAG knows, no worker had started it, so the same request can succeed when sent again. That a worker started is recorded best effort: if the database was unreachable then, a task that killed its worker can rarely be reported `interrupted`, so treat a file that fails again after a resend as `unexpected` | `true` |
 | `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
 
 The list only grows: a code is never renamed or reused, and new ones can
@@ -235,20 +235,28 @@ hostname destinations must be restricted.
 
 Best-effort: one attempt, no retries, a 5 s deadline, and any failure is
 logged without affecting the indexing result. A task a restart interrupts,
-or one that no worker ever picked up (except one failed by a delete, which
-sends nothing), gets its `"error"` callback once OpenRAG
-notices, up to a few minutes later: with `interrupted` (retryable) if the task
+or one that no worker ever picked up, gets its `"error"` callback once OpenRAG
+notices (except, best effort, one whose file or partition gets a `DELETE`,
+even one that then fails, before its callback goes out), up to a few minutes later: with `interrupted` (retryable) if the task
 was still queued, else with `unexpected`, not retryable: the file may be what
 killed the worker. That callback goes out within an hour of the failure or not
-at all, and not when the same file was uploaded again since: the newer upload's
-task reports instead. The file may also already be indexed, as the task can
+at all, and not when the same file was uploaded again before it is sent: the
+newer upload's task reports instead. A callback names the file, not the task:
+one sent just as the file is uploaded again can arrive after that upload was
+accepted. Put your own identifier in the upload metadata (it is echoed back)
+or poll the task to tell them apart. The file may also already be indexed, as the task can
 stop just after saving it: check before sending it again. Rarely, a task gets
 two callbacks, an `"error"` then its own `"success"` (it was still running
 after all: keep the success), two `"error"`s, or a `"success"` then an
 `"error"`, and a task cancelled just before a restart can get an `"error"`.
 Its token is sent only when `INDEXING_SECRETS_KEY` is set, the same, on the API
 and where the callback is sent from (see
-[the variable](/openrag/documentation/env_vars)).
+[the variable](/openrag/documentation/env_vars)). The `callback_url` is
+stored unencrypted, as a queue job's is: only the token is encrypted. A
+URL carrying a credential (a signed query, a user and password) can be read
+in the `jobs` table while the task runs. The settle with its worker's report
+drops it at once; one owed or left over waits for the next claim, about an
+hour at most. A backup taken meanwhile keeps it for as long as the backup.
 Delivery is not guaranteed, so
 keep a client-side timeout and fall back to polling the task-status URL. The
 `callback_url` must use HTTP(S) and pass the literal-address SSRF guard — see
