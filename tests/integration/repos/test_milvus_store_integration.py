@@ -69,7 +69,7 @@ async def test_catalog_guard_and_reconciliation_with_real_stores(dense_only_stor
         ]
     )
     embedder = AsyncMock()
-    embedder.embed.return_value = [_embedding(0.1)]
+    embedder.embed_query.return_value = [_embedding(0.1)]
     searcher = CatalogSearcher(VectorStoreSearcher(vectors, embedder, catalog, "default", vector_field=_FIELD), catalog)
     chunks = await searcher.search("document", ["reconcile_a"], 10, with_surrounding_chunks=False)
     assert [c.document_id for c in chunks] == ["live"]

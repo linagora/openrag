@@ -752,6 +752,19 @@ This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
 
+## OpenRAG UNRELEASED: a search embeds its query on a timeout of its own
+
+A search now embeds its question with `EMBEDDER_QUERY_TIMEOUT` (30 s by default, retried
+once), instead of the embedder's own timeout (`EMBEDDER_TIMEOUT`, 120 s, retried twice).
+Indexing is unchanged. So an embedder that stops answering fails a search in about a minute,
+instead of keeping the user waiting for several minutes.
+
+If you raised `EMBEDDER_TIMEOUT`, or an endpoint's `timeout`, because your embedder is
+slow, set `EMBEDDER_QUERY_TIMEOUT`, or that endpoint's `query_timeout` in its `extra`, to
+what one query needs. Otherwise those searches fail. With several embedders, a search
+whose embedder fails leaves that embedder's partitions out of the answer, with a warning
+in the log.
+
 ## OpenRAG UNRELEASED: indexing without Ray
 
 Nothing changes unless you ask for it: `INDEXING_BACKEND` stays `ray`. With
