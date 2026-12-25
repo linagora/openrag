@@ -284,12 +284,14 @@ class UserService:
                     self._refuse_managed_change(existing_user, setting)
         demotes_admin = existing_user.is_admin and updates.get("is_admin") is False
 
-        revoked = 0
-        if demotes_admin:
-            revoked = await self._auth_service.revoke_oidc_sessions_by_user(user_id)
         user = await self._user_repo.update_user(user_id, **updates)
         if user is None:
             raise UserNotFoundError(f"User '{user_id}' not found")
+        # Revoke only once the write has succeeded: a rejected update must not
+        # sign the user out.
+        revoked = 0
+        if demotes_admin:
+            revoked = await self._auth_service.revoke_oidc_sessions_by_user(user_id)
         logger.info("Updated user info", user_id=user_id, revoked_oidc_sessions=revoked)
         return {
             "id": user.id,

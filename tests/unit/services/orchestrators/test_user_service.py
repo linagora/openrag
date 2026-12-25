@@ -454,11 +454,11 @@ async def test_update_user_revokes_oidc_sessions_when_admin_is_demoted():
 
     assert out["is_admin"] is False
     assert auth.revoked_users == [2]
-    assert repo.events == ["revoke", "update"]
+    assert repo.events == ["update", "revoke"]
 
 
 @pytest.mark.asyncio
-async def test_update_user_does_not_demote_admin_when_oidc_revocation_fails():
+async def test_update_user_keeps_the_demotion_when_oidc_revocation_fails():
     repo = FakeUserRepo(existing={2})
     repo._users[2] = User(id=2, display_name="Admin", is_admin=True)
     auth = FakeAuthService(repo.events, fail_revoke=True)
@@ -466,9 +466,25 @@ async def test_update_user_does_not_demote_admin_when_oidc_revocation_fails():
     with pytest.raises(RuntimeError, match="revocation failed"):
         await _svc(repo, auth_service=auth).update_user(2, UserUpdate(is_admin=False))
 
-    assert repo.updated == []
-    assert repo._users[2].is_admin is True
-    assert repo.events == ["revoke"]
+    assert repo._users[2].is_admin is False
+    assert repo.events == ["update", "revoke"]
+
+
+@pytest.mark.asyncio
+async def test_update_user_keeps_oidc_sessions_when_the_update_is_rejected():
+    repo = FakeUserRepo(existing={2})
+    repo._users[2] = User(id=2, display_name="Admin", is_admin=True)
+    auth = FakeAuthService(repo.events)
+
+    async def reject(user_id, **fields):
+        raise ConflictError("Another user already has this email address.")
+
+    repo.update_user = reject
+
+    with pytest.raises(ConflictError):
+        await _svc(repo, auth_service=auth).update_user(2, UserUpdate(is_admin=False, email="taken@example.org"))
+
+    assert auth.revoked_users == []
 
 
 @pytest.mark.asyncio
