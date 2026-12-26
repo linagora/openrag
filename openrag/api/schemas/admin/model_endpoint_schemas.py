@@ -101,6 +101,36 @@ def validate_llm_token_extra(extra: dict[str, Any] | None) -> dict[str, Any] | N
     return extra
 
 
+def validate_embedder_extra(extra: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Reject invalid batching controls in embedder ``extra``.
+
+    ``bool`` is explicitly excluded because it is an ``int`` subclass. These
+    values configure concurrency and request slicing, so accepting a string,
+    float, boolean, or non-positive integer would fail later during lazy
+    embedder construction or silently reduce throughput.
+    """
+    if not extra:
+        return extra
+    for key in ("embed_concurrency", "batch_size"):
+        if key not in extra:
+            continue
+        value = extra[key]
+        # ``embed_concurrency: null`` is an existing inheritance convention:
+        # normalize_embedder_extra removes it so the static default applies.
+        if key == "embed_concurrency" and value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"extra.{key} must be a positive integer")
+    return extra
+
+
+def validate_embedder_batch_size(value: Any) -> Any:
+    """Require an actual positive integer for an embedder's top-level batch size."""
+    if type(value) is not int or value <= 0:
+        raise ValueError("batch_size must be a positive integer")
+    return value
+
+
 def validate_vlm_extra(extra: dict[str, Any] | None) -> dict[str, Any] | None:
     """Reject an ``extra.max_image_side`` that is not a positive integer — VLMs only.
 
@@ -170,10 +200,18 @@ class CreateModelEndpointRequest(RedactedExtraRepr, BaseModel):
         """Persist the same model name used by validation and inference."""
         return _normalize_model_name(value)
 
+    @field_validator("batch_size", mode="before")
+    @classmethod
+    def validate_model_type_batch_size(cls, value: Any, info: ValidationInfo) -> Any:
+        """Apply strict batching validation only to embedder creation."""
+        if info.data.get("model_type") == "embedder":
+            return validate_embedder_batch_size(value)
+        return value
+
     @field_validator("extra")
     @classmethod
-    def validate_extra_token_budgets(cls, value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
-        """Reject non-positive-int LLM token budgets in ``extra`` — LLMs only.
+    def validate_model_type_extra(cls, value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        """Apply ``extra`` validation scoped to the endpoint's model type.
 
         ``model_type`` is declared before ``extra``, so it is already validated
         and present in ``info.data`` here (absent only when it failed its own
@@ -181,6 +219,8 @@ class CreateModelEndpointRequest(RedactedExtraRepr, BaseModel):
         """
         if info.data.get("model_type") == "vlm":
             return validate_vlm_extra(value)
+        if info.data.get("model_type") == "embedder":
+            return validate_embedder_extra(value)
         if info.data.get("model_type") != "llm":
             return value
         return validate_llm_token_extra(value)

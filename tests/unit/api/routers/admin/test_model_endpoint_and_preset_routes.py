@@ -93,6 +93,14 @@ class FakeModelEndpointService:
         **fields: Any,
     ) -> dict[str, Any]:
         """Record endpoint updates and echo the merged response row."""
+        if model_type == "embedder" and isinstance(fields.get("extra"), dict):
+            from core.config.model_endpoints import validate_embedder_extra_update
+            from core.utils.exceptions import ValidationError
+
+            try:
+                validate_embedder_extra_update(fields["extra"], self.endpoint_extra)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
         recorded = {"name": name, "model_type": model_type, **fields}
         if acknowledge_indexed_data:
             recorded["acknowledge_indexed_data"] = True
@@ -233,6 +241,202 @@ async def test_create_model_endpoint_normalizes_payload(async_client_factory):
     ]
 
 
+@pytest.mark.parametrize(
+    "bad_setting",
+    [
+        {"extra": {"embed_concurrency": "4"}},
+        {"extra": {"embed_concurrency": 1.5}},
+        {"extra": {"embed_concurrency": 1.0}},
+        {"extra": {"embed_concurrency": True}},
+        {"extra": {"embed_concurrency": False}},
+        {"extra": {"embed_concurrency": 0}},
+        {"extra": {"embed_concurrency": -3}},
+        {"extra": {"batch_size": "4"}},
+        {"extra": {"batch_size": 1.5}},
+        {"extra": {"batch_size": 1.0}},
+        {"extra": {"batch_size": True}},
+        {"extra": {"batch_size": False}},
+        {"extra": {"batch_size": 0}},
+        {"extra": {"batch_size": -3}},
+        {"batch_size": "4"},
+        {"batch_size": 1.5},
+        {"batch_size": 1.0},
+        {"batch_size": True},
+        {"batch_size": False},
+        {"batch_size": 0},
+        {"batch_size": -3},
+    ],
+)
+@pytest.mark.asyncio
+async def test_create_embedder_rejects_invalid_batching_settings(async_client_factory, bad_setting):
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    payload = {
+        "name": "embed-a",
+        "model_type": "embedder",
+        "endpoint": "http://embedder:8000/v1",
+        **bad_setting,
+    }
+
+    async with async_client_factory(app) as client:
+        response = await client.post("/model-endpoints/", json=payload)
+
+    assert response.status_code == 422
+    assert model_service.calls == []
+
+
+@pytest.mark.parametrize("model_type", ["stt", "llm", "vlm", "reranker"])
+@pytest.mark.asyncio
+async def test_non_embedder_create_and_update_coerce_batch_size(async_client_factory, model_type, monkeypatch):
+    async def no_prime():
+        return None
+
+    monkeypatch.setattr(model_endpoints, "prime_max_model_tokens", no_prime)
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    async with async_client_factory(app) as client:
+        created = await client.post(
+            "/model-endpoints/",
+            json={
+                "name": "endpoint",
+                "model_type": model_type,
+                "endpoint": "http://host/v1",
+                "model_name": "model",
+                "batch_size": "8",
+            },
+        )
+        updated = await client.put(f"/model-endpoints/{model_type}/endpoint", json={"batch_size": "8"})
+
+    assert created.status_code == 201
+    assert updated.status_code == 200
+    for operation, fields in model_service.calls:
+        if operation in ("create", "update"):
+            assert fields["batch_size"] == 8
+            assert type(fields["batch_size"]) is int
+
+
+@pytest.mark.asyncio
+async def test_embedder_create_and_update_accept_positive_integer_batch_size(async_client_factory):
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    async with async_client_factory(app) as client:
+        created = await client.post(
+            "/model-endpoints/",
+            json={"name": "embed-a", "model_type": "embedder", "endpoint": "http://host", "batch_size": 8},
+        )
+        updated = await client.put("/model-endpoints/embedder/embed-a", json={"batch_size": 8})
+    assert created.status_code == 201
+    assert updated.status_code == 200
+    assert [fields["batch_size"] for op, fields in model_service.calls if op in ("create", "update")] == [8, 8]
+
+
+@pytest.mark.parametrize(
+    ("saved_extra", "submitted_extra", "timeout"),
+    [
+        ({"embed_concurrency": 0}, {"embed_concurrency": 0}, 60),
+        (
+            {"embed_concurrency": 0, "api_key": "old-key"},
+            {"embed_concurrency": 0, "api_key": "rotated-key"},
+            None,
+        ),
+        ({"batch_size": 0}, {"batch_size": 0}, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_update_embedder_allows_unchanged_legacy_batching_value(
+    async_client_factory, saved_extra, submitted_extra, timeout
+):
+    """A full-form update may resubmit a legacy value without changing it."""
+    from api.error_handlers import register_error_handlers
+
+    model_service = FakeModelEndpointService()
+    model_service.endpoint_extra = saved_extra
+    app = _build_app(model_service=model_service)
+    register_error_handlers(app)
+    payload = {"extra": submitted_extra}
+    if timeout is not None:
+        payload["timeout"] = timeout
+
+    async with async_client_factory(app) as client:
+        response = await client.put("/model-endpoints/embedder/embed-a", json=payload)
+
+    assert response.status_code == 200
+    update = next(fields for name, fields in model_service.calls if name == "update")
+    assert update["extra"] == submitted_extra
+    assert update["extra"] is not saved_extra
+
+
+@pytest.mark.parametrize(
+    ("saved_extra", "submitted_extra"),
+    [
+        ({"embed_concurrency": 0}, {"embed_concurrency": -1}),
+        ({"embed_concurrency": 0}, {"embed_concurrency": False}),
+        ({"embed_concurrency": 1}, {"embed_concurrency": True}),
+        ({"embed_concurrency": False}, {"embed_concurrency": 0}),
+        (
+            {"embed_concurrency": 0, "batch_size": 8},
+            {"embed_concurrency": 0, "batch_size": 0},
+        ),
+        ({"batch_size": 0}, {"batch_size": -1}),
+        ({"batch_size": 4}, {"batch_size": 0}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_update_embedder_rejects_changed_or_new_invalid_legacy_batching_value(
+    async_client_factory, saved_extra, submitted_extra
+):
+    """The unchanged-value exception cannot be used to introduce invalid data."""
+    from api.error_handlers import register_error_handlers
+
+    model_service = FakeModelEndpointService()
+    model_service.endpoint_extra = saved_extra
+    app = _build_app(model_service=model_service)
+    register_error_handlers(app)
+
+    async with async_client_factory(app) as client:
+        response = await client.put(
+            "/model-endpoints/embedder/embed-a",
+            json={"extra": submitted_extra},
+        )
+
+    assert response.status_code == 422
+    assert model_service.calls == []
+
+
+@pytest.mark.asyncio
+async def test_update_embedder_can_correct_legacy_batching_value(async_client_factory):
+    from api.error_handlers import register_error_handlers
+
+    model_service = FakeModelEndpointService()
+    model_service.endpoint_extra = {"embed_concurrency": 0}
+    app = _build_app(model_service=model_service)
+    register_error_handlers(app)
+
+    async with async_client_factory(app) as client:
+        response = await client.put(
+            "/model-endpoints/embedder/embed-a",
+            json={"extra": {"embed_concurrency": 4}},
+        )
+
+    assert response.status_code == 200
+    update = next(fields for name, fields in model_service.calls if name == "update")
+    assert update["extra"] == {"embed_concurrency": 4}
+
+
+@pytest.mark.asyncio
+async def test_update_embedder_omitting_extra_does_not_reload_or_rewrite_it(async_client_factory):
+    model_service = FakeModelEndpointService()
+    model_service.endpoint_extra = {"embed_concurrency": 0}
+    app = _build_app(model_service=model_service)
+
+    async with async_client_factory(app) as client:
+        response = await client.put("/model-endpoints/embedder/embed-a", json={"timeout": 60})
+
+    assert response.status_code == 200
+    update = next(fields for name, fields in model_service.calls if name == "update")
+    assert "extra" not in update
+
+
 @pytest.mark.asyncio
 async def test_indexed_usage_totals_files_across_partitions(async_client_factory):
     """The confirmation needs a real number, so the route sums what it returns."""
@@ -290,6 +494,65 @@ async def test_update_model_endpoint_forwards_only_provided_fields(async_client_
             },
         )
     ]
+
+
+@pytest.mark.parametrize(
+    "bad_setting",
+    [
+        {"extra": {"embed_concurrency": "4"}},
+        {"extra": {"embed_concurrency": 1.5}},
+        {"extra": {"embed_concurrency": True}},
+        {"extra": {"embed_concurrency": False}},
+        {"extra": {"embed_concurrency": 0}},
+        {"extra": {"embed_concurrency": -3}},
+        {"extra": {"batch_size": "4"}},
+        {"extra": {"batch_size": 1.5}},
+        {"extra": {"batch_size": True}},
+        {"extra": {"batch_size": False}},
+        {"extra": {"batch_size": 0}},
+        {"extra": {"batch_size": -3}},
+        {"batch_size": "4"},
+        {"batch_size": 1.5},
+        {"batch_size": True},
+        {"batch_size": False},
+        {"batch_size": 0},
+        {"batch_size": -3},
+    ],
+)
+@pytest.mark.asyncio
+async def test_update_embedder_rejects_invalid_batching_settings(async_client_factory, bad_setting):
+    from api.error_handlers import register_error_handlers
+
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    register_error_handlers(app)
+
+    async with async_client_factory(app) as client:
+        response = await client.put("/model-endpoints/embedder/embed-a", json=bad_setting)
+
+    assert response.status_code == 422
+    assert not any(name == "update" for name, _ in model_service.calls)
+
+
+@pytest.mark.parametrize(
+    "bad_setting",
+    [{"extra": {key: value}} for key in ("embed_concurrency", "batch_size") for value in (1.0,)]
+    + [{"batch_size": 1.0}],
+)
+@pytest.mark.asyncio
+async def test_update_embedder_rejects_float_batching_values(async_client_factory, bad_setting):
+    """Even historically clamped float values remain invalid on new writes."""
+    from api.error_handlers import register_error_handlers
+
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    register_error_handlers(app)
+
+    async with async_client_factory(app) as client:
+        response = await client.put("/model-endpoints/embedder/embed-a", json=bad_setting)
+
+    assert response.status_code == 422
+    assert not any(name == "update" for name, _ in model_service.calls)
 
 
 @pytest.mark.asyncio

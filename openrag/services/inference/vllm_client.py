@@ -609,11 +609,14 @@ class VLLMEmbedder(Embedder):
         self._served_probed = False
         self._served_probe_lock = asyncio.Lock()
         self._dimension: int | None = dimension
+        for name, value in (("batch_size", batch_size), ("embed_concurrency", embed_concurrency)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
         # Big documents produce thousands of chunks; sending them in one request
         # overruns the endpoint's time budget. Split into `batch_size` slices and
         # run at most `embed_concurrency` of them at once to bound remote load.
-        self._batch_size = max(1, batch_size)
-        self._embed_concurrency = max(1, embed_concurrency)
+        self._batch_size = batch_size
+        self._embed_concurrency = embed_concurrency
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"

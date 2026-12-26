@@ -246,17 +246,15 @@ def _register_recording_components():
 async def test_indexing_uses_named_embedder_loaded_from_model_endpoint_registry():
     settings = _settings()
     embedder_factory = _build_embedder_factory(settings)
-    repo = _FakeEndpointRepo(
-        [
-            _row(
-                name="admin-embedder",
-                model_type="embedder",
-                endpoint="http://named-embedder/v1",
-                model_name="named-embedder-model",
-                implementation="e2e-recording-embedder",
-            )
-        ]
+    endpoint = _row(
+        name="admin-embedder",
+        model_type="embedder",
+        endpoint="http://named-embedder/v1",
+        model_name="named-embedder-model",
+        implementation="e2e-recording-embedder",
     )
+    endpoint.extra["batch_size"] = 11
+    repo = _FakeEndpointRepo([endpoint])
     await _hydrate(settings, repo)
 
     row, default_embedder, _ = await _run_pipeline(
@@ -271,7 +269,69 @@ async def test_indexing_uses_named_embedder_loaded_from_model_endpoint_registry(
     assert _RecordingEmbedder.instances[0].kwargs["endpoint"] == "http://named-embedder/v1"
     assert _RecordingEmbedder.instances[0].kwargs["model_name"] == "named-embedder-model"
     assert _RecordingEmbedder.instances[0].kwargs["api_key"] == "key-a"
+    assert _RecordingEmbedder.instances[0].kwargs["batch_size"] == 11
     assert row["chunks"][0].embedding == [0.25]
+
+
+@pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size"])
+@pytest.mark.parametrize("legacy_value", [True, False, 0, -3, 1, 0.5, 1.0, 0.0, -0.5])
+@pytest.mark.asyncio
+async def test_worker_uses_legacy_batching_fallback_without_mutating_row(setting, legacy_value):
+    """Worker hydration preserves the old clamp result for saved settings.
+
+    This is especially relevant to batch_size: the old worker failed earlier
+    with duplicate keywords, while the API historically clamped it to one.
+    The fixed worker now uses the same effective API behavior.
+    """
+    settings = _settings()
+    endpoint = _row(
+        name="legacy-embedder",
+        model_type="embedder",
+        endpoint="http://legacy-embedder/v1",
+        model_name="legacy-model",
+        implementation="e2e-recording-embedder",
+    )
+    endpoint.extra[setting] = legacy_value
+    repo = _FakeEndpointRepo([endpoint])
+
+    await _hydrate(settings, repo)
+    embedder = _build_embedder_factory(settings)("legacy-embedder")
+
+    assert embedder.kwargs[setting] == 1
+    assert type(embedder.kwargs[setting]) is int
+    assert repo._rows[0].extra[setting] is legacy_value
+
+
+@pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size_extra", "batch_size_column"])
+@pytest.mark.parametrize("bad", [None, "4", 1.5, -1.5, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
+def test_indexer_embedder_factory_rejects_invalid_saved_batching_settings(setting, bad):
+    """Unnormalized malformed values fail; service hydration handles legacy fallbacks first."""
+    import services.inference.vllm_client  # noqa: F401  register the production embedder
+    from core.config.model_endpoints import ModelEndpointConfig
+
+    settings = _settings()
+    kwargs: dict[str, Any] = {
+        "name": "bad-embedder",
+        "endpoint": "http://bad-embedder/v1",
+        "model_name": "bad-model",
+        "batch_size": 32,
+        "timeout": 10.0,
+        "extra": {"implementation": "vllm"},
+        "vector_field": "vector_bad",
+    }
+    if setting == "embed_concurrency":
+        kwargs["extra"][setting] = bad
+        match = setting
+    elif setting == "batch_size_extra":
+        kwargs["extra"]["batch_size"] = bad
+        match = "batch_size"
+    else:
+        kwargs["batch_size"] = bad
+        match = "batch_size"
+    settings.models.embedder["bad-embedder"] = ModelEndpointConfig.model_construct(**kwargs)
+
+    with pytest.raises(ValueError, match=match):
+        _build_embedder_factory(settings)("bad-embedder")
 
 
 class _RecordingLLM:
