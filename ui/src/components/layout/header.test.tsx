@@ -9,6 +9,8 @@ const authState = vi.hoisted(() => ({
   logout: vi.fn(() => false),
 }));
 
+// The NEW badge reads the app version through a query: not what these tests are about.
+
 vi.mock("@/lib/auth", () => ({
   useAuth: () => ({
     user: {

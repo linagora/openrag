@@ -45,6 +45,8 @@ export const router = createBrowserRouter(
         { path: "documents/:partition/:fileId", element: <DocumentDetailPage /> },
         { path: "jobs", element: <JobListPage /> },
         { path: "jobs/:id", element: <JobDetailPage /> },
+        // Rendered by AdminLayout, which keeps it mounted across pages.
+        { path: "chat", element: null },
         {
           path: "settings",
           element: (
