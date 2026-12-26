@@ -212,7 +212,8 @@ later, with a backoff. When it is `false`, don't resend it as it is.
 | `quota_exceeded` | The user's file quota is reached: free some first | `false` |
 | `not_found` | The partition or the document is gone | `false` |
 | `transient` | The database rolled the work back for a conflict with another write (a serialization failure, a deadlock, a lock or statement timeout). Nothing is wrong with the file | `true` |
-| `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
+| `unexpected` | Anything else, with `INDEXING_BACKEND=ray` a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
+| `poison` | Since UNRELEASED, with `INDEXING_BACKEND=queue` only: the job failed 3 times in a way that counts against its limit, in any mix of a failure that could pass (`transient`) and its worker dying while it ran alone. The queue had already run it again after each; waiting out a service outage and a crash in a shared run don't count. Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
 
 The list only grows: a code is never renamed or reused, and new ones can
 appear, so treat an unknown code by its `retryable` flag. Both fields are

@@ -377,7 +377,8 @@ hand OpenRag a URL to notify once the task settles.
 **Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`, plus on `"error"`
 `error_code` and `retryable` (#1536), both from `classify_failure` (`core/utils/failure_kind.py`,
 `Failure(kind, error_code, retryable)`), whose specification is IDX_03B_SPEC section 6: the codes
-are public API (`API.mdx`), lowercase, and only grow; the internal `error_reason` text never leaves
+are public API (`API.mdx`, whose table `tests/unit/core/utils/test_failure_kind.py` keeps equal to
+`CALLBACK_ERROR_CODES`, `retryable` included), lowercase, and only grow; the internal `error_reason` text never leaves
 the server. Named failures are tested before the 429/502/503/504 status rule (`QuotaExceededError`
 is a 429 and stays `quota_exceeded`; a dead Ray worker, `WorkerUnavailableError` from `_actor_unavailable`, is a 503 that stays `unexpected`, since the file may have killed it). A Milvus write refused by its rate limit, or one pymilvus ran
 out of time retrying in place, is raised as `VDBUnavailableError` (`_is_transient`,

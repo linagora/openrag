@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import pickle
 import socket
+from pathlib import Path
 
 import pytest
 from core.utils.exceptions import (
@@ -216,3 +217,41 @@ def test_a_stored_code_gives_back_the_callbacks_retryable(code, retryable):
 
     failure = failure_for_code(code)
     assert (failure.error_code, failure.retryable) == (code, retryable)
+
+
+_API_DOC = Path(__file__).resolve().parents[4] / "docs" / "content" / "docs" / "documentation" / "API.mdx"
+
+
+def _documented_error_codes() -> dict[str, bool]:
+    """The callback error-code table of API.mdx: each code and its ``retryable`` column."""
+    lines = _API_DOC.read_text(encoding="utf-8").splitlines()
+    start = lines.index("| `error_code` | What failed | `retryable` |")
+    codes: dict[str, bool] = {}
+    for line in lines[start + 2 :]:
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        code = cells[0].strip("`")
+        assert code not in codes, f"{code} is listed twice"
+        assert cells[-1] in {"`true`", "`false`"}, f"{code}: retryable is {cells[-1]!r}"
+        codes[code] = cells[-1] == "`true`"
+    return codes
+
+
+def test_the_api_docs_list_every_callback_error_code_and_no_other():
+    from core.utils.failure_kind import CALLBACK_ERROR_CODES
+
+    assert set(_documented_error_codes()) == CALLBACK_ERROR_CODES
+
+
+def test_the_api_docs_give_each_callback_error_code_its_retryable():
+    from core.utils.failure_kind import failure_for_code
+
+    for code, retryable in _documented_error_codes().items():
+        assert failure_for_code(code).retryable is retryable, code
+
+
+def test_the_cancel_codes_are_not_callback_error_codes():
+    from core.utils.failure_kind import CALLBACK_ERROR_CODES, CANCELLED, DELETED, SUPERSEDED
+
+    assert not {CANCELLED, SUPERSEDED, DELETED} & CALLBACK_ERROR_CODES
