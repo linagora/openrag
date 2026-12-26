@@ -36,7 +36,9 @@ class FakeLLM:
         return {"choices": [{"message": {"content": content}}]}
 
 
-def _contextualizer(*, llm=None, mode="SimpleRag", prompt_service=None, partitions=None, clock=None):
+def _contextualizer(
+    *, llm=None, mode="SimpleRag", prompt_service=None, partitions=None, clock=None, detect_language=None
+):
     config = SimpleNamespace(
         rag=SimpleNamespace(mode=mode, max_contextualized_query_len=512),
         partitions=partitions or {},
@@ -47,7 +49,7 @@ def _contextualizer(*, llm=None, mode="SimpleRag", prompt_service=None, partitio
         config=config,
         prompt_service=prompt_service or PromptService(prompt_repo=_EmptyPromptRepo(), config=_PROMPT_CFG),
         llm=llm or FakeLLM(),
-        detect_language=lambda _text, **_kwargs: "en",
+        detect_language=detect_language or (lambda _text, **_kwargs: "en"),
         clock=clock or (lambda: _NOW),
     )
 
@@ -72,6 +74,19 @@ async def test_the_dates_come_from_the_clock_it_is_given():
     assert "Current date: Wednesday, September 16, 2026, 23:30:00" in system
     assert "- today 2026-09-16T00:00:00+00:00, tomorrow 2026-09-17T00:00:00+00:00" in system
     assert "- last week [2026-09-07, 2026-09-14)" in system
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("detected", "language"), [(None, "en"), ("fr", "fr")])
+async def test_the_query_language_is_english_when_detection_fails(detected, language):
+    payload = json.dumps({"requires_retrieval": True, "query_list": [{"query": "q", "temporal_filters": None}]})
+    llm = FakeLLM(chat_responses=[payload])
+    ctx = _contextualizer(llm=llm, mode="ChatBotRag", detect_language=lambda _text, **_kwargs: detected)
+
+    await ctx.contextualize([{"role": "user", "content": "?"}])
+
+    system = llm.chat_calls[0][0][0]["content"]
+    assert f"Language for `query` field: {language}\n" in system
 
 
 _TOOL_TURN = [

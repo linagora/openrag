@@ -121,7 +121,7 @@ class QueryContextualizer:
         llm_messages = build_contextualizer_messages(
             contextualizer.content,
             messages=messages,
-            query_language=self._detect_language(last_user),
+            query_language=self._detect_language(last_user) or "en",
             # UTC, not the host clock: see build_contextualizer_messages.
             now=self._clock(),
         )
