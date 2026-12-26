@@ -47,7 +47,7 @@ def _make_searcher(
     store.query_chunks_by_filter = AsyncMock(return_value=filter_results or [])
 
     embedder = MagicMock()
-    embedder.embed = AsyncMock(return_value=[_EMBED_VEC])
+    embedder.embed_query = AsyncMock(return_value=[_EMBED_VEC])
 
     doc_repo = MagicMock()
     doc_repo.get_file_ids_by_relationship = AsyncMock(return_value=file_ids_by_rel or [])
@@ -121,7 +121,7 @@ async def test_search_embeds_query_and_calls_store():
     )
     await searcher.search(query="hello", partition=["p1"], top_k=5, with_surrounding_chunks=False)
 
-    embedder.embed.assert_awaited_once_with(["hello"])
+    embedder.embed_query.assert_awaited_once_with(["hello"])
     store.search.assert_awaited_once()
     call_kwargs = store.search.call_args.kwargs
     assert call_kwargs["embedding"] == _EMBED_VEC
