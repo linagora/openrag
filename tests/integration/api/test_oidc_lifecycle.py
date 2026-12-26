@@ -136,7 +136,6 @@ class _StubVectorDB:
         self.get_user_by_external_id = _RayMethodStub(
             "get_user_by_external_id", self._impl_get_user_by_external_id, self.calls
         )
-        self.update_user_fields = _RayMethodStub("update_user_fields", self._impl_update_user_fields, self.calls)
         self.create_oidc_session = _RayMethodStub("create_oidc_session", self._impl_create_oidc_session, self.calls)
         self.get_oidc_session_by_token = _RayMethodStub(
             "get_oidc_session_by_token", self._impl_get_oidc_session_by_token, self.calls
@@ -176,21 +175,6 @@ class _StubVectorDB:
 
     def _impl_get_user_by_external_id(self, external_user_id: str):
         return self._users_by_sub.get(external_user_id)
-
-    def _impl_update_user_fields(self, user_id: int, fields: dict):
-        user = self._users_by_id.get(user_id)
-        if user is None:
-            raise ValueError(f"User {user_id} not found")
-        _ALLOWED = {"display_name", "email"}
-        bad = set(fields) - _ALLOWED
-        if bad:
-            raise ValueError(f"Cannot update non-whitelisted user fields: {sorted(bad)}")
-        for k, v in fields.items():
-            if v is None:
-                continue
-            if k == "email" and isinstance(v, str):
-                v = v.strip().lower()
-            user[k] = v
 
     def _impl_create_oidc_session(self, **kwargs):
         sid_key = self._next_session_id
