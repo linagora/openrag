@@ -1,5 +1,10 @@
 """Prompt assembly helpers — pure string-formatting builders + disk loader."""
 
+from .attachment_summary_builder import (
+    build_group_messages,
+    build_intent_messages,
+    build_merge_messages,
+)
 from .calendar_anchors import calendar_anchors
 from .casual_response import build_casual_response_prompt
 from .chat_prompt_builder import (
@@ -62,6 +67,9 @@ __all__ = [
     "calendar_anchors",
     # map-reduce
     "build_map_messages",
+    "build_group_messages",
+    "build_intent_messages",
+    "build_merge_messages",
     "SYSTEM_PROMPT_MAP",
     "USER_PROMPT_TEMPLATE",
     # VLM

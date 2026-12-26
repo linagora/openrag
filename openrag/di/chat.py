@@ -12,6 +12,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from services.capabilities.attachment_intent import AttachmentIntentRouter
+from services.capabilities.attachment_summary import AttachmentSummarizer
 from services.capabilities.contextualize import QueryContextualizer
 from services.capabilities.retrieve import SourceRetriever
 from services.capabilities.scope import ScopeResolver
@@ -25,6 +27,7 @@ from services.orchestrators.answer_service import AnswerService
 from services.orchestrators.chat_service import ChatService
 
 if TYPE_CHECKING:
+    from core.chat.ports import ChunkReader
     from core.config.root import Settings
     from core.llm.llm import LLM
     from services.orchestrators.prompt_service import PromptService
@@ -41,6 +44,7 @@ def create_chat_service(
     workspace_service: WorkspaceService,
     prompt_service: PromptService,
     llm_factory: Callable[[str], LLM] | None = None,
+    chunk_reader: ChunkReader | None = None,
 ) -> ChatService:
     """A ``ChatService`` running the ``classic`` graph over these services.
 
@@ -48,7 +52,9 @@ def create_chat_service(
     no catalog endpoint answers, and the one map-reduce runs on. *llm_factory*
     resolves the catalog's endpoints by name (a partition's ``chat_llm``, the
     ``"default"`` alias); ``None`` in unit tests. *web_search_service* is
-    ``None`` when no provider is configured.
+    ``None`` when no provider is configured. *chunk_reader* reads the attached
+    files for a summary; ``None`` (unit tests) leaves every request with
+    attachments a question.
     """
     contextualizer = QueryContextualizer(
         config=config,
@@ -72,6 +78,12 @@ def create_chat_service(
         prompt_settings=prompt_settings,
         clock=datetime.now,
         detect_language=detect_language,
+        intent_router=AttachmentIntentRouter(config=config, semaphore=get_llm_semaphore)
+        if chunk_reader is not None
+        else None,
+        attachment_summarizer=AttachmentSummarizer(reader=chunk_reader, config=config, semaphore=get_llm_semaphore)
+        if chunk_reader is not None
+        else None,
     )
     return ChatService(
         config=config,

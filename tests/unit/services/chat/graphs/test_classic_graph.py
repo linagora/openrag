@@ -32,6 +32,7 @@ class RecordingSteps(ClassicSteps):
     def __init__(self, **updates: dict) -> None:
         self.ran: list[str] = []
         self._updates = updates
+        self._intent_router = self._attachment_summarizer = object()
 
     async def _record(self, name: str) -> dict:
         self.ran.append(name)
@@ -50,6 +51,9 @@ class RecordingSteps(ClassicSteps):
             "last_user_message": "q",
             "scope": Scope(partitions=ctx.partitions),
         }
+
+    async def intent(self, state, ctx):
+        return await self._record("intent")
 
     async def route(self, state, ctx):
         return await self._record("route")
@@ -72,8 +76,14 @@ class RecordingSteps(ClassicSteps):
     async def summarize(self, state, ctx):
         return await self._record("summarize")
 
+    async def digest(self, state, ctx):
+        return await self._record("digest")
+
     async def prompt(self, state, ctx):
         return await self._record("prompt")
+
+    def digested(self, state):
+        return state.get("intent") == "summary"
 
 
 def _context(*, route: Route = Route.DOCUMENTS, **metadata) -> ChatContext:
@@ -120,6 +130,75 @@ async def test_a_question_is_contextualized_retrieved_and_fitted():
         "budget",
         "prompt",
     ]
+
+
+_ATTACHED = {
+    "messages": [],
+    "custom_prompt": None,
+    "last_user_message": "q",
+    "scope": Scope(partitions=["p"], file_ids=["f"], kind="attachment", attachment_ids=["f"]),
+}
+
+
+@pytest.mark.asyncio
+async def test_a_summary_of_attachments_skips_the_search_and_reads_the_files_in_full():
+    steps = RecordingSteps(scope=_ATTACHED, intent={"intent": "summary"})
+
+    assert await _run(steps, _context()) == ["scope", "intent", "budget", "digest", "prompt"]
+
+
+@pytest.mark.asyncio
+async def test_attachments_without_text_go_back_to_the_search_path():
+    steps = RecordingSteps(
+        scope=_ATTACHED,
+        intent={"intent": "summary"},
+        digest={"intent": "question"},
+        route=_NOT_CASUAL,
+        contextualize={"queries": _QUERIES},
+        retrieve=_FOUND,
+    )
+
+    ran = await _run(steps, _context())
+
+    assert ran[:5] == ["scope", "intent", "budget", "digest", "route"]
+    assert "retrieve" in ran
+
+
+@pytest.mark.asyncio
+async def test_a_question_about_attachments_takes_the_search_path():
+    steps = RecordingSteps(
+        scope=_ATTACHED,
+        intent={"intent": "question"},
+        route=_NOT_CASUAL,
+        contextualize={"queries": _QUERIES},
+        retrieve=_FOUND,
+    )
+
+    assert await _run(steps, _context()) == [
+        "scope",
+        "intent",
+        "route",
+        "contextualize",
+        "trace_config",
+        "retrieve",
+        "budget",
+        "prompt",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_without_attachments_the_router_does_not_run():
+    steps = RecordingSteps(route=_NOT_CASUAL, contextualize={"queries": _QUERIES}, retrieve=_FOUND)
+
+    assert "intent" not in await _run(steps, _context())
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_without_the_summary_wiring_never_routes():
+    steps = RecordingSteps(scope=_ATTACHED, route=_NOT_CASUAL, contextualize={"queries": _QUERIES}, retrieve=_FOUND)
+    steps._intent_router = None
+
+    assert "intent" not in await _run(steps, _context())
 
 
 @pytest.mark.asyncio

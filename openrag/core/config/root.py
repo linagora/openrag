@@ -31,6 +31,7 @@ from .mcp import MCPServerConfig
 from .model_endpoints import ModelsConfig
 from .presets import PresetsConfig
 from .retrieval import (
+    AttachmentSummaryConfig,
     MapReduceConfig,
     RAGConfig,
     RerankerConfig,
@@ -57,6 +58,7 @@ class Settings(ConfigMixin):
     rdb: RDBConfig = Field(default_factory=RDBConfig)
     reranker: RerankerConfig = Field(default_factory=_default_reranker_config)
     map_reduce: MapReduceConfig = Field(default_factory=MapReduceConfig)
+    attachment_summary: AttachmentSummaryConfig = Field(default_factory=AttachmentSummaryConfig)
     verbose: VerboseConfig = Field(default_factory=VerboseConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     llm_context: LLMContextConfig = Field(default_factory=LLMContextConfig)

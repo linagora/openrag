@@ -32,6 +32,9 @@ class ClassicState(TypedDict, total=False):
     last_user_message: str
     scope: Scope
 
+    # intent: "summary" when the request asks for the attached files, read in full.
+    intent: str
+
     # route, then contextualize, which can recognise an acknowledgement.
     casual: CasualMessagePolicy | None
     acknowledgement_candidate: bool
@@ -57,7 +60,7 @@ class ClassicState(TypedDict, total=False):
     retrieved_docs: list
     retrieved_web_results: list[WebResult]
 
-    # budget, summarize, prompt: the sources as they reach the prompt.
+    # budget, summarize or digest, prompt: the sources as they reach the prompt.
     docs: list
 
     # small_talk or prompt: the messages to send, and how to answer them.

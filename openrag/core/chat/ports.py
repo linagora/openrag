@@ -128,4 +128,22 @@ class WebSearchBackend(Protocol):
         ...
 
 
-__all__ = ["DocumentRetrieval", "PromptLibrary", "WebSearchBackend", "WorkspaceLookup"]
+class ChunkReader(Protocol):
+    """Reads a file's chunks without searching (``PartitionService``)."""
+
+    async def list_partitions(self) -> list[dict]:
+        """Every partition, as rows keyed by ``partition``."""
+        ...
+
+    async def list_all_chunks(
+        self,
+        partition: str,
+        include_embedding: bool = True,
+        file_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """``{"content", "metadata"}`` for the chunks of *file_id* in *partition*, in no set order."""
+        ...
+
+
+__all__ = ["ChunkReader", "DocumentRetrieval", "PromptLibrary", "WebSearchBackend", "WorkspaceLookup"]
