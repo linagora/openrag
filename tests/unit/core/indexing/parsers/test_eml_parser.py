@@ -256,3 +256,101 @@ async def test_an_attachment_is_parsed_with_the_emails_image_hint(extract_images
     )
 
     assert seen == [extract_images]
+
+
+def _eml_with_a_pdf() -> bytes:
+    msg = email.message.EmailMessage()
+    msg["Subject"] = "Report"
+    msg.set_content("see attached")
+    msg.add_attachment(b"%PDF-1.4\n%%EOF\n", maintype="application", subtype="pdf", filename="report.pdf")
+    return msg.as_bytes()
+
+
+def _raising(error: BaseException):
+    class FailingParser:
+        async def parse(self, document: Document):
+            raise error
+
+    return FailingParser()
+
+
+def _email(raw: bytes) -> Document:
+    return Document(filename="mail.eml", content_type=DocumentType.EML, raw_bytes=raw)
+
+
+def _outages() -> list[BaseException]:
+    """What ``classify_failure`` calls ``dependency_unavailable``, as an attachment's parser raises it."""
+    from core.utils.exceptions import InferenceConnectionError, InferenceTimeoutError
+    from services.workers.parsers.pdf_engine import PdfEngineClosed
+
+    return [
+        PdfEngineClosed("the PDF engine is closed"),
+        InferenceConnectionError("the speech-to-text endpoint is down"),
+        InferenceTimeoutError("the speech-to-text endpoint did not answer"),
+        # Wrapped, as a Ray call or a converter re-raises it: the cause decides.
+        _wrapped(InferenceConnectionError("down")),
+    ]
+
+
+def _wrapped(cause: BaseException) -> RuntimeError:
+    try:
+        raise RuntimeError("conversion failed") from cause
+    except RuntimeError as wrapper:
+        return wrapper
+
+
+def _attachment_failures() -> list[BaseException]:
+    """What fails one attachment, not what parses it: skipped, the email parses."""
+    from core.utils.exceptions import WorkerUnavailableError
+
+    return [
+        ValueError("not a PDF after all"),
+        # A Ray parser worker that died may have been killed by this very file.
+        WorkerUnavailableError("the Marker pool restarted"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _outages(), ids=lambda error: type(error).__name__)
+async def test_on_the_queue_an_attachment_whose_parser_is_down_fails_the_email(error) -> None:
+    """Completed without it, the email would keep no trace of the attachment; the queue retries it instead."""
+    with pytest.raises(type(error)):
+        await EmlParser(attachment_parsers={"pdf": _raising(error)}, outage_fails_the_email=True).parse(
+            _email(_eml_with_a_pdf())
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage_fails_the_email", [True, False], ids=["queue", "ray"])
+@pytest.mark.parametrize("error", _attachment_failures(), ids=lambda error: type(error).__name__)
+async def test_an_attachment_that_fails_to_parse_is_skipped_and_the_email_parses(error, outage_fails_the_email) -> None:
+    processed = await EmlParser(
+        attachment_parsers={"pdf": _raising(error)}, outage_fails_the_email=outage_fails_the_email
+    ).parse(_email(_eml_with_a_pdf()))
+
+    assert "see attached" in processed.text_blocks[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _outages(), ids=lambda error: type(error).__name__)
+async def test_on_ray_an_attachment_whose_parser_is_down_is_skipped_as_before(error) -> None:
+    """Nothing retries a failed email on Ray: it completes without the attachment, by default."""
+    processed = await EmlParser(attachment_parsers={"pdf": _raising(error)}).parse(_email(_eml_with_a_pdf()))
+
+    assert "see attached" in processed.text_blocks[0].text
+
+
+@pytest.mark.asyncio
+async def test_on_the_queue_an_outage_in_a_nested_email_fails_the_outer_one() -> None:
+    from core.utils.exceptions import InferenceConnectionError
+
+    outer = email.message.EmailMessage()
+    outer["Subject"] = "Fwd: Report"
+    outer.set_content("forwarded")
+    outer.add_attachment(_eml_with_a_pdf(), maintype="application", subtype="octet-stream", filename="report.eml")
+    nested = EmlParser(
+        attachment_parsers={"pdf": _raising(InferenceConnectionError("down"))}, outage_fails_the_email=True
+    )
+
+    with pytest.raises(InferenceConnectionError):
+        await EmlParser(attachment_parsers={"eml": nested}, outage_fails_the_email=True).parse(_email(outer.as_bytes()))

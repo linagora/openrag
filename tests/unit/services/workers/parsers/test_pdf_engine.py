@@ -309,6 +309,38 @@ async def test_a_caller_cancelled_while_the_backend_loads_leaves_one_load(engine
     assert len(loads) == 1
 
 
+async def test_a_load_that_fails_after_its_start_was_cancelled_leaves_no_unread_error():
+    """The shield keeps the load running past the cancelled start: its error is read all the same."""
+    loading = threading.Event()
+    release = threading.Event()
+
+    def prepare():
+        loading.set()
+        release.wait(5)
+        raise ValueError("no model")
+
+    engine = _engine(prepare=prepare)
+    unread: list[dict] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: unread.append(context))
+    try:
+        start = asyncio.create_task(engine.start())
+        await _until(loading.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        preparing = engine._preparing
+        release.set()
+        await asyncio.wait({preparing})
+        del preparing
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+        await engine.close(grace=0)
+
+    assert unread == []
+
+
 async def test_a_conversion_waiting_on_the_first_start_stops_when_the_engine_closes(tmp_path):
     loading = threading.Event()
 
@@ -1118,3 +1150,23 @@ def test_building_the_engine_starts_no_child():
 
     assert engine.healthy
     assert all(executor is None for executor in engine._executors)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_conversion_the_engine_s_close_cut_short_is_requeued_uncharged(wrapped):
+    """A worker that exits on an error closes its engines while jobs convert (#1585): those jobs are the
+    stop's, not their files' fault, and go back to the queue as on a lost lease, with no failure charged."""
+    from core.utils.failure_kind import classify_failure
+
+    error: Exception = PdfEngineClosed("The marker engine was closed during the conversion")
+    if wrapped:
+        try:
+            raise RuntimeError("Marker conversion failed") from error
+        except RuntimeError as outer:
+            error = outer
+
+    failure = classify_failure(error)
+
+    assert failure.kind == "dependency"
+    assert failure.retryable
+    assert isinstance(PdfEngineClosed("closed"), RuntimeError)

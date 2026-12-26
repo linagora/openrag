@@ -1,7 +1,9 @@
 """The queue's indexing worker: claim the jobs of its lanes, run them, settle them.
 
-One process is one worker, with one ``lease_owner`` made when it starts. Its
-loop claims up to its free concurrency and runs each job through the shared
+One process is one worker, with one ``lease_owner`` made when it starts. It
+first starts what its lanes parse with (a GPU lane's engine loads its models),
+then its loop claims from all its lanes at once, up to each lane's free
+concurrency, and runs each job through the shared
 :class:`~services.workers.indexer_pool.IndexingRuntime`, reporting through
 :class:`~services.workers.jobs_task_state.JobsTaskState`. A heartbeat renews
 every lease it holds from a thread of its own, on a connection of its own, so
@@ -12,11 +14,16 @@ a stage that holds the event loop for minutes doesn't lose its lease.
   chunks unless it committed.
 - A job whose cancel is requested stops before its next pipeline stage and
   ends ``CANCELLED``.
+- A job whose file now parses with an engine this worker doesn't run, or on
+  another of its own lanes (the PDF loader changed since it was queued), is
+  given back on that lane before it runs, uncharged. One whose parser now
+  needs no engine (the cpu lane's) runs here.
 - A heartbeat that fails for a full lease stops every job (self-fencing), at
   that deadline: the sweeper may already have handed them to another worker.
   The worker then exits with an error, as when the heartbeat thread dies.
 - On shutdown the worker stops claiming, gives its jobs the grace period to
-  finish, then stops the rest and gives their leases back, uncharged.
+  finish, then stops the rest and gives their leases back, uncharged. Then it
+  closes its lanes' engines, which kills their child processes.
 
 A job ends with its writes, then the settle (which releases its fence, slot
 and content claim under the attempt's token), then its callback, then its
@@ -33,7 +40,7 @@ import socket
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +59,7 @@ from core.utils.error_summary import failure_reason_from_exception
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.jobs_task_state import JobsTaskState
+from services.workers.parsers.routing import backend_for_lane
 from services.workers.queue_sweeper import send_queue_callback
 from services.workers.stages.store import remove_attempt_vectors, remove_earlier_attempt_vectors
 
@@ -100,6 +108,29 @@ STAGE_WRITER_CLOSE_TIMEOUT_SECONDS = 10.0
 DRAIN_ABANDON_TIMEOUT_SECONDS = (
     CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS + CALLBACK_TIMEOUT_SECONDS + SETTLE_UPLOAD_TIMEOUT_SECONDS
 )
+
+#: On shutdown, after the drain, how long an engine's chunks still running may
+#: take before its children are killed. The drain has stopped every job, and
+#: a stopped conversion kills its slot's child, so none should be left.
+ENGINE_CLOSE_GRACE_SECONDS = 5.0
+#: How long the worker waits for its engines' close, the kill of their
+#: children included, before it stops without it: a child that won't die
+#: (each slot's kill waits for it in turn) must not stretch the stop past
+#: Compose's ``stop_grace_period``.
+ENGINE_CLOSE_TIMEOUT_SECONDS = ENGINE_CLOSE_GRACE_SECONDS + 10.0
+
+#: How long a job sent to another lane waits there before it can be claimed:
+#: two workers whose settings disagree, in a rolling deploy, would otherwise
+#: send it back and forth as fast as they claim (#1585).
+REROUTE_DELAY_SECONDS = 5.0
+#: How long a reroute waits after a give-back that failed, doubled each time
+#: up to the longest. The run keeps
+#: its claim meanwhile, so the heartbeat keeps the lease: left to expire, the
+#: lease would come back through the sweeper, which can't tell an attempt that
+#: never started: it sends a shared job back solo, and charges a solo job a
+#: failure (#1750).
+REROUTE_RETRY_FIRST_SECONDS = 1.0
+REROUTE_RETRY_MAX_SECONDS = 30.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -276,7 +307,13 @@ class _Run:
 
 
 class QueueWorker:
-    """Claims the jobs of ``lanes`` and runs up to ``concurrency`` of them at once."""
+    """Claims the jobs of ``lanes`` and runs up to each lane's concurrency of them at once.
+
+    A lane in ``lane_concurrency`` runs up to that many jobs (a GPU lane: its
+    engine's slots, so the pod claims no more jobs than its engine can start
+    while another pod is idle; the chunks of those jobs still share the
+    slots); every other lane up to ``concurrency``.
+    """
 
     def __init__(
         self,
@@ -288,6 +325,7 @@ class QueueWorker:
         lanes: Sequence[str],
         concurrency: int,
         open_heartbeat_repository: OpenRepository,
+        lane_concurrency: Mapping[str, int] | None = None,
         owner: str | None = None,
         lease_seconds: int = LEASE_SECONDS,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
@@ -296,28 +334,38 @@ class QueueWorker:
         poll_min_seconds: float = CLAIM_POLL_MIN_SECONDS,
         poll_max_seconds: float = CLAIM_POLL_MAX_SECONDS,
         callback_sender: Any = None,
+        start_timeout: float | None = None,
     ) -> None:
         if not lanes:
             raise ValueError("A queue worker needs at least one lane.")
         if concurrency < 1:
             raise ValueError("A queue worker runs at least one job at a time.")
+        lane_concurrency = dict(lane_concurrency or {})
+        unserved = sorted(set(lane_concurrency) - set(lanes))
+        if unserved:
+            raise ValueError(f"Concurrency given for lanes the worker doesn't serve: {unserved}")
+        if any(limit < 1 for limit in lane_concurrency.values()):
+            raise ValueError("A queue worker runs at least one job of each lane at a time.")
         self.owner = owner or new_lease_owner()
         self._runtime = runtime
         self._jobs = job_repo
         self._documents = document_repo
         self._vectors = vector_store
         self._lanes = list(lanes)
-        self._concurrency = concurrency
+        self._lane_limits = {lane: lane_concurrency.get(lane, concurrency) for lane in self._lanes}
+        # Whether the lanes have started and the loop claims (``ready``).
+        self._ready = False
         self._lease_seconds = lease_seconds
         self._grace = shutdown_grace_seconds
         self._vector_write_timeout = vector_write_timeout
+        self._start_timeout = start_timeout
         self._poll_min = poll_min_seconds
         self._poll_max = poll_max_seconds
         self._callback_sender = callback_sender
         self._task_state = JobsTaskState(
             job_repo, lease_seconds=lease_seconds, on_report=self._on_report, on_end=self._on_end
         )
-        self._worker = runtime.build_worker(self._task_state, max_active_tasks=concurrency)
+        self._worker = runtime.build_worker(self._task_state, max_active_tasks=sum(self._lane_limits.values()))
         # By job and attempt: an attempt the sweeper requeued can still be
         # cleaning up here when this worker claims the job's next one.
         self._runs: dict[tuple[str, int], _Run] = {}
@@ -344,22 +392,40 @@ class QueueWorker:
 
     # --- Lifecycle -----------------------------------------------------------------
 
+    @property
+    def ready(self) -> bool:
+        """True once the lanes have started and the loop claims, until shutdown is requested."""
+        return self._ready and self._shutdown is not None and not self._shutdown.is_set()
+
     def request_shutdown(self) -> None:
         """Stop claiming and drain; safe from a signal handler on the worker's loop."""
         if self._shutdown is not None:
             self._shutdown.set()
 
     async def run(self) -> None:
-        """Claim and run jobs until :meth:`request_shutdown`, then drain."""
+        """Start the lanes, claim and run jobs until :meth:`request_shutdown`, then drain."""
         self._loop = asyncio.get_running_loop()
         self._shutdown = asyncio.Event()
         self._wake = asyncio.Event()
-        await asyncio.to_thread(self._heartbeat.start)
+        # Before the lanes start: the series exist while the models load.
         initialize_ingest_counters()
         initialize_stage_writer_counters()
         log = logger.bind(owner=self.owner, lanes=self._lanes)
-        log.info("Queue worker started", concurrency=self._concurrency)
+        if not await self._start_lanes(log):
+            return
         try:
+            await asyncio.to_thread(self._heartbeat.start)
+        except BaseException:
+            try:
+                # Its thread may have started before the error or the cancel.
+                await asyncio.to_thread(self._heartbeat.stop)
+            finally:
+                await self._close_engines()
+            raise
+        log.info("Queue worker started", concurrency=self._lane_limits)
+        drained = False
+        try:
+            self._ready = True
             delay = self._poll_min
             while not self._shutdown.is_set():
                 claimed = await self._claim()
@@ -368,29 +434,144 @@ class QueueWorker:
                     continue
                 await self._wait(delay)
                 delay = min(delay * 2, self._poll_max)
+            self._ready = False
             await self._drain()
+            drained = True
             await self._close_stage_writer()
             await self._finish_held()
         finally:
-            await asyncio.to_thread(self._heartbeat.stop)
-            log.info("Queue worker stopped")
+            self._ready = False
+            try:
+                if not drained:
+                    # An error or a cancel: the jobs stop before their engines
+                    # close, or a conversion cut short could pass for a file's
+                    # own failure (an email's attachment, skipped).
+                    await self._stop_runs()
+            finally:
+                try:
+                    await self._close_engines()
+                finally:
+                    await asyncio.to_thread(self._heartbeat.stop)
+                    log.info("Queue worker stopped")
         if self._heartbeat_error is not None:
             # Exit with an error: a worker that can't keep a lease must not run.
             raise RuntimeError("The queue heartbeat stopped or fenced: this worker can't keep its leases") from (
                 self._heartbeat_error
             )
 
-    async def _claim(self) -> list[IndexationJob]:
+    async def _start_lanes(self, log: Any) -> bool:
+        """Start what the lanes parse with, before the first claim; False when asked to stop first.
+
+        A start that fails, or outlasts ``start_timeout`` (a model load that
+        hangs), closes what it started and raises: the worker exits with an
+        error, having claimed nothing, and its deployment restarts it. One
+        stopped by a shutdown, or cancelled, closes what it started too.
+        """
         assert self._shutdown is not None
-        free = self._concurrency - len(self._runs)
-        if free <= 0:
+        start = asyncio.ensure_future(self._runtime.start(self._lanes))
+        stop = asyncio.ensure_future(self._shutdown.wait())
+        try:
+            await asyncio.wait({start, stop}, timeout=self._start_timeout, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Cancelled from outside (the process is going): the start stops,
+            # and what it started closes, before the cancel goes on.
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+            try:
+                await self._close_engines()
+            except Exception:
+                # The cancel goes on, not this: the process is going anyway.
+                log.exception("Queue worker could not close its lanes' engines while cancelled")
+            raise
+        finally:
+            stop.cancel()
+        if not start.done():
+            stopping = self._shutdown.is_set()
+            if stopping:
+                log.info("Queue worker asked to stop while its lanes started")
+            else:
+                log.error("The queue worker's lanes did not start in time", timeout_seconds=self._start_timeout)
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+            await self._close_engines()
+            if stopping:
+                return False
+            raise TimeoutError(f"The queue worker's lanes did not start within {self._start_timeout:g} s")
+        try:
+            start.result()
+        except BaseException:
+            log.exception("Starting the queue worker's lanes failed")
+            await self._close_engines()
+            raise
+        return True
+
+    async def _close_engines(self) -> None:
+        """Close the lanes' engines, waiting at most ``ENGINE_CLOSE_TIMEOUT_SECONDS``.
+
+        A close past that bound is left to go on, uncancelled, and the stop
+        goes on without it, within Compose's ``stop_grace_period``; the
+        children it still had to kill go with the container.
+        """
+        close = asyncio.ensure_future(self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS))
+        done, _ = await asyncio.wait({close}, timeout=ENGINE_CLOSE_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning(
+                "Closing the lanes' engines outlasted its bound; stopping without it",
+                timeout_seconds=ENGINE_CLOSE_TIMEOUT_SECONDS,
+            )
+            self._hold(close)
+            return
+        close.result()
+
+    async def _claim(self) -> list[IndexationJob]:
+        """Claim from every lane at once, up to each lane's free concurrency.
+
+        One claim, not one per lane: the repository then keeps a single order
+        across the lanes, so a solo job next in one of them stops the refills
+        of the others until this worker has drained for it. Claimed lane by
+        lane, a busy lane listed first would keep the solo job of a later one
+        waiting for as long as its own backlog lasted.
+        """
+        assert self._shutdown is not None
+        free = {lane: max(self._lane_limits[lane] - self._running_in(lane), 0) for lane in self._lanes}
+        total = sum(free.values())
+        if total == 0 or self._shutdown.is_set():
             return []
         claim = asyncio.ensure_future(
-            self._jobs.claim_jobs(lanes=self._lanes, limit=free, owner=self.owner, lease_seconds=self._lease_seconds)
+            self._jobs.claim_jobs(
+                lanes=list(self._lanes),
+                limit=total,
+                lane_limits=free,
+                owner=self.owner,
+                lease_seconds=self._lease_seconds,
+            )
         )
         stop = asyncio.ensure_future(self._shutdown.wait())
         try:
             await asyncio.wait({claim, stop}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Cancelled from outside: the claim stops too, rolled back unless
+            # it has committed. What it took by then goes straight back, as
+            # none of it started; a commit the cancel cut off before its
+            # answer leaves those leases to expire for the sweeper. The wait
+            # for it is bounded, as the stop budget counts: a claim still
+            # unwinding past it gives its jobs back if it ends before the
+            # process does, or leaves their leases to expire.
+            claim.cancel()
+            try:
+                await asyncio.wait({claim}, timeout=CLEANUP_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                # Cancelled again while it waits: the claim is held all the same.
+                self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
+                raise
+            if not claim.done():
+                self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
+            elif not claim.cancelled() and claim.exception() is None:
+                # Held, so a cancel during the give-back doesn't cut it off.
+                give_back = asyncio.ensure_future(self._give_back_unstarted(claim.result()))
+                self._hold(give_back)
+                await asyncio.shield(give_back)
+            raise
         finally:
             stop.cancel()
         if not claim.done():
@@ -417,6 +598,11 @@ class QueueWorker:
                 observe_queue_wait_from(job.created_at.isoformat(), now=job.claimed_at)
             self._start(job)
         return claimed
+
+    def _running_in(self, lane: str) -> int:
+        # Not a run whose report has ended its job: its parse and its writes are
+        # done, and only its callback and its upload's settlement are left.
+        return sum(1 for run in self._runs.values() if run.job.lane == lane and run.ended is None)
 
     async def _give_back_late_claim(self, claim: asyncio.Future[list[IndexationJob]]) -> None:
         try:
@@ -502,6 +688,25 @@ class QueueWorker:
                     "A stopped job's unwind outlasted the drain; abandoning it, its lease expires"
                 )
                 self._abandon(task)
+
+    async def _stop_runs(self) -> None:
+        """Stop every run at once and wait for its unwind, bounded as the drain's stops are.
+
+        The exit on an error or a cancel, which has no grace period: each
+        stopped run gives its lease back, as on a shutdown.
+        """
+        pending = {run.task for run in self._runs.values() if run.task is not None and not run.task.done()}
+        if not pending:
+            return
+        logger.warning("Queue worker stopping its jobs on its way out", jobs=len(pending))
+        for run in list(self._runs.values()):
+            self._stop_run(run, "shutdown")
+        _, stuck = await asyncio.wait(pending, timeout=self._vector_write_timeout + DRAIN_ABANDON_TIMEOUT_SECONDS)
+        for task in stuck:
+            logger.bind(task_id=task.get_name()).warning(
+                "A stopped job's unwind outlasted the stop; abandoning it, its lease expires"
+            )
+            self._abandon(task)
 
     async def _close_stage_writer(self) -> None:
         """Write the stage history the runs left buffered, before the catalog pool closes.
@@ -745,6 +950,22 @@ class QueueWorker:
                     await attach()
                 await self._task_state.complete(task, list(job.degraded_stages or []))
                 return
+            # The lane was chosen at the enqueue, from the PDF loader the API
+            # had then; the parse resolves it again from this worker's. A job
+            # queued before the loader changed would fail on the lane guard
+            # (a PDF), or lose its PDF attachments (an email), when its parser
+            # now needs an engine: it goes to that engine's lane instead,
+            # unstarted and uncharged. A parser that needs none (the cpu lane's)
+            # runs on any worker, so that job runs here: given back, it would
+            # wait on a deployment that runs no cpu worker.
+            # By the name the parse detects the type from, not the stored one:
+            # sanitized, a name such as ``.pdf`` loses the extension the parse sees.
+            parsed_name = metadata.get("original_filename") or job.filename
+            if parsed_name is not None:
+                lane = self._runtime.lane_for(parsed_name, metadata.get("mimetype"), indexation_config)
+                if lane != job.lane and (lane in self._lanes or backend_for_lane(lane) is not None):
+                    await self._reroute(run, lane, log)
+                    return
             if not await self._task_state.start(task):
                 return
             if replace:
@@ -881,15 +1102,58 @@ class QueueWorker:
         if run.stopped_by == "shutdown":
             await self._return_lease(run, log)
 
-    async def _return_lease(self, run: _Run, log: Any) -> None:
+    async def _reroute(self, run: _Run, lane: str, log: Any) -> None:
+        """Give a claimed job back on the lane its file now parses on, before it ran.
+
+        Two workers whose settings disagree (a rolling deploy of a loader
+        change) would send it back and forth: each hop waits
+        ``REROUTE_DELAY_SECONDS`` before the next claim, costs no attempt's
+        failure and parses nothing, and the warning names both lanes. It ends
+        once every worker runs the same settings.
+        """
+        log.warning("The job's file now parses on another lane; giving it back there", lane=run.job.lane, to_lane=lane)
+        # Until it is given back, or the run is stopped (a lost lease, or the
+        # drain, whose stop gives the job back on its old lane), for one lease
+        # at most: a give-back that keeps failing while the heartbeat renews
+        # would hold the old lane's slot for good. Past it the lease is left to
+        # expire, and the sweeper recovers the job as a crash: it comes back
+        # solo, on its old lane, and a solo job is charged (#1750).
+        give_up_at = time.monotonic() + self._lease_seconds
+        retry = REROUTE_RETRY_FIRST_SECONDS
+        while not await self._return_lease(run, log, lane=lane):
+            if time.monotonic() + retry > give_up_at:
+                log.warning("Giving up giving the job back on its new lane; its lease will expire", to_lane=lane)
+                return
+            await asyncio.sleep(retry)
+            retry = min(retry * 2, REROUTE_RETRY_MAX_SECONDS)
+
+    async def _return_lease(self, run: _Run, log: Any, *, lane: str | None = None) -> bool:
+        """False when the give-back failed, and the job is still this attempt's."""
         job = run.job
         try:
             async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
-                outcome = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
+                if lane is None:
+                    outcome = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
+                else:
+                    outcome = await self._jobs.give_back_job(
+                        job_id=job.id,
+                        attempt=job.attempt,
+                        owner=self.owner,
+                        lane=lane,
+                        delay_seconds=REROUTE_DELAY_SECONDS,
+                    )
         except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
-            log.warning("Could not give a stopped queue job back", error=str(exc) or type(exc).__name__)
-            return
-        log.info("Job given back on shutdown", outcome=outcome.value if outcome is not None else "stale")
+            log.warning(
+                "Could not give a stopped queue job back"
+                if lane is None
+                else "Could not give the job back on its new lane",
+                error=str(exc) or type(exc).__name__,
+            )
+            return False
+        log.info(
+            "Job given back on shutdown" if lane is None else "Job given back on its new lane",
+            outcome=outcome.value if outcome is not None else "stale",
+        )
         if outcome == DocumentStatus.CANCELLED:
             # The give-back ended it (a cancel asked before its commit, or a
             # delete), under this attempt's token: its upload is this run's to
@@ -897,6 +1161,7 @@ class QueueWorker:
             # fails afterwards can't lose it.
             run.ended = DocumentStatus.CANCELLED
             record_document_terminal(DocumentStatus.CANCELLED.value)
+        return True
 
     async def _after_run(self, run: _Run, path: str, log: Any) -> None:
         """Once this attempt's own report ended the job: its callback, then its upload.

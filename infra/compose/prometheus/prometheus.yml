@@ -64,14 +64,14 @@ scrape_configs:
   # The queue workers' own /metrics (`-m di.indexing_worker`, --metrics-port,
   # 9464 by default): without Ray, the ingestion metrics are recorded there.
   # Same bearer as the API's. Found by DNS, because Compose resolves a service
-  # name to every replica it runs and to none without the `queue` profile: a
-  # stack with no worker has no target here to report down.
+  # name to every replica it runs and to none without its profile (`queue`,
+  # `queue-gpu`): a stack with no worker has no target here to report down.
   - job_name: "openrag-indexing-worker"
     metrics_path: "/metrics"
     authorization:
       type: Bearer
       credentials_file: /etc/prometheus/openrag_token
     dns_sd_configs:
-      - names: ["indexing-worker-cpu"]
+      - names: ["indexing-worker-cpu", "indexing-worker-gpu"]
         type: A
         port: 9464

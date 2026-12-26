@@ -129,7 +129,7 @@ Supporting metrics:
 | `openrag_jobs_oldest_waiting_dependency_seconds` | gauge | `lane` | `/metrics` | The longest time between one's first such failure and its last. A job that only waits for a free worker, the service being back, adds nothing to it |
 | `openrag_jobs_committed_unfinished` | gauge | `lane` | `/metrics` | Jobs whose file is in the catalog but that haven't completed |
 | `openrag_jobs_oldest_committed_unfinished_seconds` | gauge | `lane` | `/metrics` | How long ago the oldest of them began writing its file's chunks (`files.indexed_at`) |
-| `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency |
+| `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency. On the queue, the enqueue to the first claim: a job moved to another lane, or retried, is not observed again |
 | `openrag_ingest_last_parse_completion_timestamp_seconds` | gauge | `pool` | Ray or queue worker | Progress watchdog — is a parser pool wedged. Last completed parse, or the pool's first use in the process |
 | `openrag_ingest_clock_skew_events_total` | counter | — | Ray or queue worker | Queue-wait measurements that came out negative |
 | `openrag_ingest_stage_event_queue_size` | gauge | — | Ray or queue worker | Stage transitions waiting for durable write |

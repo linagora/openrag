@@ -442,6 +442,56 @@ async def test_worker_drain_uses_the_configured_vector_write_timeout(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_worker_start_is_bounded_by_the_parse_timeout(monkeypatch):
+    """The bound a model load had inside a file's conversion, before the worker started its engines first."""
+    from core.config.indexation import LoaderConfig
+    from core.config.infrastructure import VectorDBConfig
+    from core.config.root import Settings
+
+    settings = Settings(vectordb=VectorDBConfig(collection_name="c"), loader=LoaderConfig(parse_timeout=91))
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    container = MagicMock(initialize_indexing_worker=AsyncMock(), shutdown=AsyncMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", lambda *args, **kwargs: container)
+    monkeypatch.setattr(indexing_worker, "create_indexing_runtime", MagicMock())
+    worker = MagicMock()
+    worker.return_value.run = AsyncMock()
+    monkeypatch.setattr(indexing_worker, "QueueWorker", worker)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", MagicMock())
+
+    await indexing_worker.main(["--lane", "cpu"])
+
+    assert worker.call_args.kwargs["start_timeout"] == 91
+
+
+@pytest.mark.asyncio
+async def test_the_worker_is_built_with_its_gpu_lanes_engine_slots(monkeypatch):
+    """A GPU lane claims no more jobs than its engine's slots (#1585), whatever ``--concurrency`` says."""
+    from core.config.infrastructure import VectorDBConfig
+    from core.config.root import Settings
+
+    settings = Settings(vectordb=VectorDBConfig(collection_name="c"))
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    container = MagicMock(initialize_indexing_worker=AsyncMock(), shutdown=AsyncMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", lambda *args, **kwargs: container)
+    runtime = MagicMock()
+    runtime.capacity = lambda lane: {"gpu-marker": 2}.get(lane)
+    monkeypatch.setattr(indexing_worker, "create_indexing_runtime", lambda _container: runtime)
+    worker = MagicMock()
+    worker.return_value.run = AsyncMock()
+    monkeypatch.setattr(indexing_worker, "QueueWorker", worker)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", MagicMock())
+
+    await indexing_worker.main(["--lane", "cpu", "--lane", "gpu-marker", "--concurrency", "4"])
+
+    assert worker.call_args.kwargs["runtime"] is runtime
+    assert worker.call_args.kwargs["lane_concurrency"] == {"gpu-marker": 2}
+
+
+@pytest.mark.asyncio
 async def test_the_worker_installs_the_concurrency_limiter_before_it_builds_the_container(monkeypatch):
     """The services the container builds (the parser dispatcher, the summarizer) find the limiter."""
     from core.config.root import Settings
@@ -482,3 +532,17 @@ def test_the_default_vdb_timeout_fits_the_vector_write_cap():
     from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS
 
     assert VectorDBConfig.model_fields["timeout"].default <= MAX_VECTOR_WRITE_WAIT_SECONDS
+
+
+def test_each_gpu_lane_runs_its_engine_s_slots_and_the_others_the_cli_concurrency():
+    from di.indexing_worker import lane_concurrency
+
+    class _Runtime:
+        def capacity(self, lane):
+            return {"gpu-marker": 2, "gpu-docling": 1}.get(lane)
+
+    assert lane_concurrency(_Runtime(), ["cpu", "gpu-marker", "gpu-docling", "remote"]) == {
+        "gpu-marker": 2,
+        "gpu-docling": 1,
+    }
+    assert lane_concurrency(_Runtime(), ["cpu"]) == {}
