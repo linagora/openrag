@@ -28,6 +28,8 @@ def test_openai_schemas_preserve_existing_defaults():
     assert request.top_p == 1.0
     assert request.stream is False
     assert completion.best_of == 1
+    assert request.metadata["verify_citation_support"] is False
+    assert completion.metadata["verify_citation_support"] is False
 
 
 def test_chat_request_forwards_response_format():

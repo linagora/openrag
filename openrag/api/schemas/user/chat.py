@@ -98,6 +98,7 @@ class OpenAIChatCompletionRequest(BaseModel):
                         "compare_original_query": False,
                         "bypass_query_contextualization": False,
                         "require_retrieval": False,
+                        "verify_citation_support": False,
                     },
                 }
             ]
@@ -140,6 +141,7 @@ class OpenAIChatCompletionRequest(BaseModel):
             "websearch": False,
             "llm_override": None,
             "include_all_retrieved_sources": False,
+            "verify_citation_support": False,
             "include_retrieval_trace": False,
             "compare_original_query": False,
             "bypass_query_contextualization": False,
@@ -164,7 +166,11 @@ class OpenAIChatCompletionRequest(BaseModel):
             "'compare_original_query' runs an isolated original-query retrieval only when tracing is enabled; "
             "it never changes the documents used for the answer. "
             "'bypass_query_contextualization' skips query rewriting for a traced, explicitly required retrieval; "
-            "it cannot be combined with 'compare_original_query'."
+            "it cannot be combined with 'compare_original_query'. "
+            "'verify_citation_support' (default false; enabled only by JSON true) "
+            "performs an additional LLM-based check of whether cited sources support "
+            "each answer sentence and returns the assessment in "
+            "'extra.citation_support'. It is opt-in because it adds an LLM call. "
         ),
     )
 
@@ -262,6 +268,7 @@ class OpenAICompletionRequest(BaseModel):
                         "spoken_style_answer": False,
                         "include_all_retrieved_sources": False,
                         "require_retrieval": False,
+                        "verify_citation_support": False,
                     },
                 }
             ]
@@ -299,6 +306,7 @@ class OpenAICompletionRequest(BaseModel):
             "llm_override": None,
             "include_all_retrieved_sources": False,
             "require_retrieval": False,
+            "verify_citation_support": False,
         },
         description=(
             "Extra custom parameters. 'require_retrieval' (default false; enabled only by JSON true) "
@@ -311,7 +319,11 @@ class OpenAICompletionRequest(BaseModel):
             "when the deployment sets LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT, and ignored otherwise. "
             "'include_all_retrieved_sources' (default false) adds the full, unfiltered retrieval "
             "set to the response's extra.all_retrieved_sources — off by default since it can be "
-            "large; opt in only for debugging/evaluation."
+            "large; opt in only for debugging/evaluation. "
+            "'verify_citation_support' (default false; enabled only by JSON true) "
+            "performs an additional LLM-based check of whether cited sources support "
+            "each answer sentence and returns the assessment in "
+            "'extra.citation_support'. It is opt-in because it adds an LLM call. "
         ),
     )
 

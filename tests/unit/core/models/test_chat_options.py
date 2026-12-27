@@ -17,6 +17,7 @@ def test_empty_metadata_gives_the_defaults():
         "include_retrieval_trace",
         "compare_original_query",
         "include_all_retrieved_sources",
+        "verify_citation_support",
     ],
 )
 def test_diagnostic_and_retrieval_flags_count_only_json_true(key):

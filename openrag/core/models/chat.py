@@ -87,6 +87,7 @@ class ChatOptions:
     retrieval: RetrievalOverrides = field(default_factory=RetrievalOverrides)
     # Answer
     spoken_style_answer: bool = False
+    verify_citation_support: bool = False
     # Debug
     include_retrieval_trace: bool = False
     compare_original_query: bool = False
@@ -109,6 +110,7 @@ class ChatOptions:
             include_retrieval_trace=metadata.get("include_retrieval_trace") is True,
             compare_original_query=metadata.get("compare_original_query") is True,
             include_all_retrieved_sources=metadata.get("include_all_retrieved_sources") is True,
+            verify_citation_support=metadata.get("verify_citation_support") is True,
         )
 
     @property

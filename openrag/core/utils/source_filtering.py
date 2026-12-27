@@ -7,7 +7,7 @@ import copy
 import json
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 import httpx
 from core.utils.exceptions import InferenceError, OpenRAGError
@@ -380,6 +380,7 @@ async def stream_with_source_filtering(
     include_all_retrieved: bool = False,
     extra_fields: dict | None = None,
     terminal_extra_fields: dict | Callable[[], dict] | None = None,
+    async_terminal_extra_fields: (Callable[[str, set[int] | None], Awaitable[dict]] | None) = None,
     caller_endpoint: bool = False,
 ):
     """Process an LLM SSE stream and, when active, strip source tags.
@@ -645,7 +646,7 @@ async def stream_with_source_filtering(
         yield f"data: {json.dumps(tail_chunk)}\n\n"
 
     finish_extra = None
-    if template or terminal_extra_fields:
+    if template or terminal_extra_fields or async_terminal_extra_fields:
         finish_extra = dict(extra_payload)
         if terminal_extra_fields:
             try:
@@ -655,6 +656,20 @@ async def stream_with_source_filtering(
                 logger.bind(error_type=type(error).__name__).warning(
                     "Terminal telemetry could not be finalized and was omitted."
                 )
+        if (
+            async_terminal_extra_fields
+            and saw_done
+            and not saw_error_event
+            and last_finish_reason != "length"
+        ):
+            try:
+                finalized_fields = await async_terminal_extra_fields(final_clean, citations)
+                finish_extra.update(finalized_fields)
+            except Exception as error:  # noqa: BLE001
+                logger.bind(error_type=type(error).__name__).warning(
+                    "Terminal citation-support verification failed; its result was omitted."
+                )
+
 
     if template:
         await asyncio.sleep(0.05)
