@@ -103,7 +103,8 @@ async def _row(store, job_id: str):
         """
         SELECT status, attempt, failures, run_alone, error_code, error_reason, error, first_failed_at,
                available_at, lease_owner, completed_at, cancel_requested, clock_timestamp() AS now,
-               payload ? 'callback_token_encrypted' AS has_token
+               payload ? 'callback_token_encrypted' AS has_token,
+               payload ->> 'callback_url' IS NOT NULL AS has_url
           FROM jobs WHERE id = $1
         """,
         job_id,
@@ -226,7 +227,8 @@ async def test_settle_cancelled_clears_the_callback_token(postgres_store, submis
     )
 
     row = await _row(postgres_store, job.id)
-    assert row["status"] == "CANCELLED" and row["error_code"] == "cancelled" and not row["has_token"]
+    assert row["status"] == "CANCELLED" and row["error_code"] == "cancelled"
+    assert not row["has_token"] and not row["has_url"]
     assert await postgres_store.job_repo.get_queue_callback(job.id) is None
     assert await _reservations(postgres_store, job.user_id) == 0
 
@@ -912,7 +914,8 @@ async def test_r24_a_sender_that_died_before_its_send_loses_its_token_after_an_h
     sender = _Sender()
     sweeper = QueueSweeper(postgres_store.job_repo, callback_sender=sender)
     assert (await sweeper.run_once()).tokens_cleared == 0
-    assert (await _row(postgres_store, job.id))["has_token"]
+    row = await _row(postgres_store, job.id)
+    assert row["has_token"] and row["has_url"]
 
     await postgres_store.pool.execute(
         "UPDATE jobs SET completed_at = clock_timestamp() - interval '61 minutes' WHERE id = $1", job.id
@@ -920,7 +923,8 @@ async def test_r24_a_sender_that_died_before_its_send_loses_its_token_after_an_h
     assert (await sweeper.run_once()).tokens_cleared == 1
     await sweeper.drain()
 
-    assert not (await _row(postgres_store, job.id))["has_token"]
+    row = await _row(postgres_store, job.id)
+    assert not row["has_token"] and not row["has_url"]
     assert sender.calls == []
     assert await postgres_store.job_repo.get_queue_callback(job.id) is None
 
@@ -937,7 +941,10 @@ async def test_the_success_callback_is_sent_once_by_its_sender(postgres_store, s
     assert not await send_queue_callback(postgres_store.job_repo, job.id, sender)
 
     [call] = sender.calls
-    assert (call["status"], call["failure"], call["callback_token"]) == ("success", None, "client-secret")
+    assert (call["url"], call["status"], call["failure"]) == (CALLBACK_URL, "success", None)
+    assert call["callback_token"] == "client-secret"
+    row = await _row(postgres_store, job.id)
+    assert not row["has_token"] and not row["has_url"]
 
 
 async def test_r15_the_sweeper_releases_what_a_terminal_job_still_holds(postgres_store, submission):

@@ -422,7 +422,11 @@ class PgJobRepository(JobRepository):
             row = await conn.fetchrow(
                 f"""
                 SELECT {_COLUMNS}, payload,
-                       payload - 'callback_token_encrypted' - 'callback_done' = $2::jsonb AS same_payload
+                       CASE WHEN COALESCE((payload ->> 'callback_done')::boolean, false)
+                            THEN payload - 'callback_token_encrypted' - 'callback_done' - 'callback_url'
+                                 = $2::jsonb - 'callback_url'
+                            ELSE payload - 'callback_token_encrypted' = $2::jsonb
+                       END AS same_payload
                 FROM jobs WHERE id = $1
                 """,
                 job.id,
@@ -433,8 +437,8 @@ class PgJobRepository(JobRepository):
                 stored = existing.payload or {}
                 encrypted = stored.get("callback_token_encrypted")
                 # Once no callback is left to send (``callback_done``), the
-                # server has dropped the token: the retry gets the job's
-                # record whatever token it carries.
+                # server has dropped the callback's token and URL: the retry
+                # gets the job's record whatever token or URL it carries.
                 same_token = bool(stored.get("callback_done")) or (encrypted is None and callback_token is None)
                 if encrypted is not None and cipher is not None:
                     try:
@@ -606,16 +610,16 @@ class PgJobRepository(JobRepository):
                 # QUEUED to finish what follows its commit is not superseded:
                 # it can only end COMPLETED (IDX_03B_SPEC I8, P10). It keeps
                 # the fence, and this replace gets it when that job ends. A
-                # superseded job never sends its callback: its token goes in
-                # the same statement and ``callback_done`` records that, so a
-                # retry of it still gets its record. The rest of its payload
-                # stays.
+                # superseded job never sends its callback: its token and URL
+                # go in the same statement and ``callback_done`` records that,
+                # so a retry of it still gets its record. The rest of its
+                # payload stays.
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
                        SET status = 'CANCELLED', error_reason = 'superseded', error_code = 'superseded', error = NULL,
                            superseded_by = $3, run_alone = false, vector_removal_pending = attempt > 0,
-                           payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}',
+                           payload = (payload - 'callback_token_encrypted' - 'callback_url') || '{"callback_done": true}',
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
@@ -1442,10 +1446,10 @@ class PgJobRepository(JobRepository):
 
         ``token_guard`` is ``(attempt, owner)`` for a worker's settle; the
         sweeper passes ``None`` and has checked the expired lease under its
-        own row lock. A ``CANCELLED`` job sends no callback, so its token goes
-        now, with ``callback_done``: a retry of its enqueue still gets its
-        record, as for a superseded job. A ``FAILED`` or ``COMPLETED`` one
-        keeps the token for its sender.
+        own row lock. A ``CANCELLED`` job sends no callback, so its token and
+        URL go now, with ``callback_done``: a retry of its enqueue still gets
+        its record, as for a superseded job. A ``FAILED`` or ``COMPLETED`` one
+        keeps them for its sender.
 
         A job that ends ``FAILED`` or ``CANCELLED`` after running has no later
         run to remove its chunks (section 4). Milvus is outside this
@@ -1463,7 +1467,7 @@ class PgJobRepository(JobRepository):
                    vector_removal_pending = $2::text <> 'COMPLETED' AND attempt > 0,
                    payload = CASE
                        WHEN $2::text = 'CANCELLED'
-                       THEN (payload - 'callback_token_encrypted') || '{"callback_done": true}'
+                       THEN (payload - 'callback_token_encrypted' - 'callback_url') || '{"callback_done": true}'
                        ELSE payload
                    END,
                    degraded_stages = COALESCE($9::text[], degraded_stages),
@@ -1853,7 +1857,8 @@ class PgJobRepository(JobRepository):
         tries it here and skips the job if it is held.
 
         ``fail_with`` ends it ``FAILED`` with that message instead, keeping the
-        callback token: a failed job owes its callback, which the caller sends.
+        callback token and URL: a failed job owes its callback, which the caller
+        sends.
         """
         failed = fail_with is not None
         row = await connection.fetchrow(
@@ -1864,7 +1869,7 @@ class PgJobRepository(JobRepository):
                    run_alone = false,
                    vector_removal_pending = attempt > 0,
                    payload = CASE WHEN $3::boolean THEN payload
-                       ELSE (payload - 'callback_token_encrypted') || '{"callback_done": true}' END,
+                       ELSE (payload - 'callback_token_encrypted' - 'callback_url') || '{"callback_done": true}' END,
                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL
             RETURNING id, partition, file_id, object_key
@@ -2291,7 +2296,8 @@ class PgJobRepository(JobRepository):
                        FOR UPDATE SKIP LOCKED
                 ),
                 cleared AS (
-                    UPDATE jobs SET payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}'
+                    UPDATE jobs
+                       SET payload = (payload - 'callback_token_encrypted' - 'callback_url') || '{"callback_done": true}'
                       FROM stale WHERE jobs.id = stale.id
                     RETURNING 1
                 )
@@ -2627,7 +2633,8 @@ class PgJobRepository(JobRepository):
     async def clear_queue_callback_token(self, job_id: str) -> bool:
         cleared = await self.pool.fetchval(
             """
-            UPDATE jobs SET payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}'
+            UPDATE jobs
+               SET payload = (payload - 'callback_token_encrypted' - 'callback_url') || '{"callback_done": true}'
              WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])
             RETURNING 1
             """,

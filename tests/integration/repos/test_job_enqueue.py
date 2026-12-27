@@ -19,6 +19,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")
 
 # A data directory no test writes under: no ``source`` names a path in it.
 _SOURCE_PREFIX = "/srv/openrag-test-data/"
+CALLBACK_URL = "https://client.example/callback?sig=older-signature"
 
 
 def _upload_key(name: str) -> str:
@@ -222,26 +223,27 @@ async def _payload(store, job_id: str) -> dict:
     return await store.pool.fetchval("SELECT payload FROM jobs WHERE id = $1", job_id)
 
 
-async def test_a_superseded_job_loses_its_callback_token_and_keeps_the_rest_of_its_payload(
+async def test_a_superseded_job_loses_its_callback_token_and_url_and_keeps_the_rest_of_its_payload(
     postgres_store, submission, monkeypatch
 ):
-    # A superseded job never calls back: its token goes with the supersession.
+    # A superseded job never calls back: its token and URL go with the supersession.
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     repository = postgres_store.job_repo
-    older = submission.model_copy(update={"payload": {"metadata": {"doc_rev": "1"}, "workspace_ids": ["w1"]}})
+    payload = {"metadata": {"doc_rev": "1"}, "workspace_ids": ["w1"], "callback_url": CALLBACK_URL}
+    older = submission.model_copy(update={"payload": payload})
     await repository.enqueue(older, default_quota=-1, callback_token="older-secret", replace=True)
     before = await _payload(postgres_store, older.id)
-    assert "callback_token_encrypted" in before
+    dropped = {"callback_token_encrypted", "callback_url"}
+    assert dropped <= before.keys()
     newer = older.model_copy(update={"id": "newer-replace", "object_key": _upload_key("newer-replace")})
 
     await repository.enqueue(newer, default_quota=-1, callback_token="newer-secret", replace=True)
 
     assert (await repository.get_job(older.id)).superseded_by == newer.id
     after = await _payload(postgres_store, older.id)
-    assert "callback_token_encrypted" not in after
-    expected = {key: value for key, value in before.items() if key != "callback_token_encrypted"}
+    expected = {key: value for key, value in before.items() if key not in dropped}
     assert after == {**expected, "callback_done": True}
-    assert "callback_token_encrypted" in await _payload(postgres_store, newer.id)
+    assert dropped <= (await _payload(postgres_store, newer.id)).keys()
 
 
 @pytest.mark.parametrize(
@@ -267,6 +269,50 @@ async def test_a_retry_of_a_superseded_job_gets_its_record_whatever_token_it_car
     assert (retried.id, retried.status, retried.superseded_by) == (submission.id, DocumentStatus.CANCELLED, newer.id)
     assert "callback_token_encrypted" not in await _payload(postgres_store, submission.id)
     assert (await repository.get_job(newer.id)).status == DocumentStatus.QUEUED
+
+
+@pytest.mark.parametrize("url_left_by_an_older_release", [False, True])
+@pytest.mark.parametrize(
+    "retry_url",
+    [
+        pytest.param(CALLBACK_URL, id="its-own-url"),
+        pytest.param("https://client.example/another", id="another-url"),
+        pytest.param(None, id="no-url"),
+    ],
+)
+async def test_a_retry_of_a_job_whose_callback_is_done_gets_its_record_whatever_url_it_carries(
+    postgres_store, submission, retry_url, url_left_by_an_older_release
+):
+    repository = postgres_store.job_repo
+    job = submission.model_copy(update={"payload": {"metadata": {"doc_rev": "1"}, "callback_url": CALLBACK_URL}})
+    await repository.enqueue(job, default_quota=-1)
+    assert await repository.cancel_job(job.id) == "cancelled"
+    assert "callback_url" not in await _payload(postgres_store, job.id)
+    if url_left_by_an_older_release:
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET payload = payload || $2::jsonb WHERE id = $1", job.id, {"callback_url": CALLBACK_URL}
+        )
+
+    retry = job.model_copy(update={"payload": {**job.payload, "callback_url": retry_url}})
+    retried = await repository.enqueue(retry, default_quota=-1)
+
+    assert (retried.id, retried.status) == (job.id, DocumentStatus.CANCELLED)
+    # Only the callback is waived: the rest of the submission still has to match.
+    other = job.model_copy(update={"payload": {**job.payload, "metadata": {"doc_rev": "2"}}})
+    with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
+        await repository.enqueue(other, default_quota=-1)
+
+
+async def test_a_retry_of_a_live_job_with_another_callback_url_is_refused(postgres_store, submission):
+    repository = postgres_store.job_repo
+    job = submission.model_copy(update={"payload": {"callback_url": CALLBACK_URL}})
+    await repository.enqueue(job, default_quota=-1)
+    assert (await repository.enqueue(job, default_quota=-1)).id == job.id
+
+    with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
+        await repository.enqueue(
+            job.model_copy(update={"payload": {"callback_url": "https://client.example/another"}}), default_quota=-1
+        )
 
 
 async def test_a_retry_bringing_a_token_its_live_job_never_had_is_still_refused(
