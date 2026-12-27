@@ -91,7 +91,8 @@ async def test_cancel_a_queued_job_releases_everything_at_once(postgres_store, s
     assert await postgres_store.job_repo.cancel_job(job.id) == "cancelled"
 
     row = await _row(postgres_store, job.id)
-    assert (row["status"], row["error_code"], row["has_token"]) == ("CANCELLED", "cancelled", False)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "cancelled")
+    assert not row["has_token"] and not row["has_url"]
     assert await _fence_holder(postgres_store, job.file_id) is None
     assert await _reservations(postgres_store, job.user_id) == 0
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM file_content_claims") == 0
@@ -1265,6 +1266,7 @@ async def test_a_delete_ends_a_queued_job_that_ran_before_as_a_cancel_does(postg
         False,
         False,
     )
+    assert before["has_url"] and not row["has_url"]
     assert await postgres_store.pool.fetchval(
         "SELECT vector_removal_pending AND (payload ->> 'callback_done')::boolean FROM jobs WHERE id = $1", job.id
     )

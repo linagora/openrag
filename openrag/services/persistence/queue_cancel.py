@@ -80,7 +80,7 @@ async def cancel_queue_jobs_on(
         UPDATE jobs
            SET status = 'CANCELLED', error_code = {reason_arg}, error_reason = {reason_arg}, error = NULL,
                run_alone = false, vector_removal_pending = attempt > 0,
-               payload = (payload - 'callback_token_encrypted') || '{{"callback_done": true}}',
+               payload = (payload - 'callback_token_encrypted' - 'callback_url') || '{{"callback_done": true}}',
                completed_at = clock_timestamp(), updated_at = clock_timestamp()
          WHERE id IN (SELECT id FROM jobs WHERE {scope} AND status = 'QUEUED' ORDER BY id FOR UPDATE)
         RETURNING id, object_key

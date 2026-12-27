@@ -220,7 +220,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | Column          | Type | Description |
 |------------------|------|-------------|
 | `lane`           | String (nullable) | `cpu`, `gpu-marker`, `gpu-docling`, `remote`; `NULL` for a Ray job |
-| `payload`        | JSONB (nullable) | The job's arguments; the callback token only encrypted |
+| `payload`        | JSONB (nullable) | The job's arguments; the callback token only encrypted. The callback's token and URL are dropped once it is sent or no longer owed |
 | `object_key`     | String (nullable) | The upload in the object store |
 | `attempt`        | Integer | Incremented by each claim, never decremented: it names one run, in the fencing token and on every chunk |
 | `failures`       | Integer | Runs charged to the job; it fails as `poison` when they reach `max_attempts`. A shutdown, a service outage or a crash shared with other jobs is not charged |

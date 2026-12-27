@@ -267,7 +267,7 @@ class JobRepository(ABC):
         ``"ExceptionType: message"`` admins read; ``failure`` is
         ``classify_failure``'s result. A requeued job keeps its holds; a failed
         one releases them in the same transaction, and keeps its callback token
-        for the caller to send (``get_queue_callback``) and then clear. A
+        and URL for the caller to send (``get_queue_callback``) and then clear. A
         committed job is never failed (I8): any failure after its commit is
         requeued, uncharged, with the dependency delay and no budget, unless
         a delete holds the file's fence: then it ends ``CANCELLED`` with
@@ -363,9 +363,9 @@ class JobRepository(ABC):
 
         Reclaims expired leases (T8), repairs what a dead process left on
         terminal jobs (fence, slot, content claim: I5), clears callback tokens
-        left on rows settled over an hour ago, and purges settled queue rows
-        past retention. Skips, with ``lock_acquired=False``, when another
-        process holds the lock.
+        (with their URLs) left on rows settled over an hour ago, and purges
+        settled queue rows past retention. Skips, with
+        ``lock_acquired=False``, when another process holds the lock.
         """
 
     @abstractmethod
@@ -426,7 +426,7 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def clear_queue_callback_token(self, job_id: str) -> bool:
-        """Drop a settled job's encrypted callback token after its send."""
+        """Drop a settled job's encrypted callback token and its callback URL after its send."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
