@@ -8,6 +8,7 @@ fuzzy ranking, task assembly and URL-indexation guards in isolation.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ import pytest
 from core.utils import object_keys
 from core.utils.exceptions import ValidationError, mark_indexing_worker_may_be_running
 from services.orchestrators.mcp_service import MCPService
+from services.storage.committed_chunks import drop_stale_rows
 from services.storage.fs_object_store import FsObjectStore
 
 #: index_url verifies downloaded bytes against the URL extension; these
@@ -71,7 +73,19 @@ class FakeRetrieval:
 
 
 class FakePartitions:
-    def __init__(self, *, partitions=None, files=None, exists=True, chunks=None, members=None, partition_exists=True):
+    def __init__(
+        self,
+        *,
+        partitions=None,
+        files=None,
+        exists=True,
+        chunks=None,
+        members=None,
+        partition_exists=True,
+        committed=None,
+    ):
+        #: ``indexed_at`` the catalog holds for the file under test; ``None`` lists no row, so nothing is stale.
+        self._committed = committed
         self._partitions = partitions if partitions is not None else []
         self._files = files if files is not None else {}
         self._exists = exists
@@ -92,6 +106,16 @@ class FakePartitions:
 
     async def get_file_chunks(self, partition, file_id, limit=2000):
         return list(self._chunks)
+
+    async def drop_stale_chunk_rows(self, rows, *, partition, file_id):
+        # The real filter, over a catalog that holds one stamp for the file.
+        stamp = self._committed
+
+        class _Catalog:
+            async def get_indexed_documents(self, keys):
+                return dict.fromkeys(keys, stamp) if stamp is not None else {}
+
+        return await drop_stale_rows(_Catalog(), rows, partition=partition, file_id=file_id)
 
     async def list_members(self, partition):
         return list(self._members)
@@ -1332,3 +1356,52 @@ async def test_task_status_uses_authorized_queue_snapshot():
     result = await service.get_task_status(task_id="t1", user_id=1, is_admin=False)
     assert result["task_state"] == "QUEUED"
     assert result["details"] == details
+
+
+_OLD_STAMP = datetime(2026, 12, 1, tzinfo=UTC)
+_COMMITTED_STAMP = datetime(2026, 12, 2, tzinfo=UTC)
+
+
+def _two_versions() -> list[dict]:
+    """Two chunks of an older version of f1 (listed first), then three of the committed one."""
+
+    def row(index: int, stamp: datetime, title: str) -> dict:
+        return {
+            "_id": index,
+            "text": f"c{index}",
+            "file_id": "f1",
+            "partition": "a",
+            "title": title,
+            "_openrag_indexing_task_id": "t",
+            "indexed_at": stamp.isoformat(),
+        }
+
+    return [row(i, _OLD_STAMP, "old title") for i in range(2)] + [
+        row(i, _COMMITTED_STAMP, "new title") for i in range(2, 5)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_counts_and_describes_only_the_committed_version():
+    svc = _service(
+        partitions=FakePartitions(committed=_COMMITTED_STAMP), vector_store=FakeVectorStore(rows=_two_versions())
+    )
+
+    out = await svc.get_file_info(partition="a", file_id="f1", allowed_partitions=["a"])
+
+    # The older version's chunks come first in the store: they must neither count nor supply the metadata.
+    assert out["chunk_count"] == 3
+    assert out["metadata"]["title"] == "new title"
+
+
+@pytest.mark.asyncio
+async def test_get_file_chunks_pages_only_through_the_committed_version():
+    svc = _service(
+        partitions=FakePartitions(committed=_COMMITTED_STAMP), vector_store=FakeVectorStore(rows=_two_versions())
+    )
+
+    out = await svc.get_file_chunks(partition="a", file_id="f1", allowed_partitions=["a"], offset=0, limit=2)
+
+    assert out["total_chunks"] == 3
+    assert out["has_more"] is True
+    assert [c["chunk_id"] for c in out["chunks"]] == [2, 3]

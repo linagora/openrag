@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.ports.topic_tag_repo import TopicTagRepository
@@ -86,59 +86,6 @@ class PgTopicTagRepository(TopicTagRepository):
         )
         return _delete_count(result)
 
-    async def replace_for_queue_attempt(
-        self,
-        document_id: str,
-        partition: str,
-        tags: list[str],
-        *,
-        job_id: str,
-        attempt: int,
-        owner: str,
-    ) -> bool:
-        rows = _normalize_rows([{"document_id": document_id, "partition": partition, "tag": tag} for tag in tags])
-        # ``FOR SHARE`` holds the job row to the end of the statement: a
-        # reclaim, a settle or a fail writes it, so none lands in between, and
-        # one committed first leaves no row to match. The delete keeps the
-        # tags being upserted, so no row is modified twice in the statement.
-        # No ``cancel_requested`` check: this runs after the catalog commit,
-        # and a committed job is never cancelled.
-        return await self.pool.fetchval(
-            """
-            WITH live AS (
-                SELECT 1 FROM jobs
-                 WHERE id = $5 AND attempt = $6 AND lease_owner = $7 AND status = 'SERIALIZING'
-                   FOR SHARE
-            ),
-            rows AS (
-                SELECT *
-                FROM unnest($3::text[], $4::text[]) AS t(tag, normalized_tag)
-            ),
-            deleted AS (
-                DELETE FROM topic_tags
-                 WHERE document_id = $1 AND partition = $2
-                   AND NOT (normalized_tag = ANY($4::text[]))
-                   AND EXISTS (SELECT 1 FROM live)
-            ),
-            inserted AS (
-                INSERT INTO topic_tags (document_id, partition, tag, normalized_tag)
-                SELECT $1, $2, tag, normalized_tag
-                FROM rows
-                WHERE EXISTS (SELECT 1 FROM live)
-                ON CONFLICT (document_id, partition, normalized_tag)
-                DO UPDATE SET tag = EXCLUDED.tag
-            )
-            SELECT EXISTS (SELECT 1 FROM live)
-            """,
-            document_id,
-            partition,
-            [row["tag"] for row in rows],
-            [row["normalized_tag"] for row in rows],
-            job_id,
-            attempt,
-            owner,
-        )
-
     async def search(self, partition: str, tag: str, top_k: int = 10) -> list[dict]:
         rows = await self.pool.fetch(
             """
@@ -153,6 +100,30 @@ class PgTopicTagRepository(TopicTagRepository):
             max(1, top_k),
         )
         return [self._row_to_dict(row) for row in rows]
+
+
+async def replace_topic_tags_on(
+    conn: asyncpg.Connection, document_id: str, partition: str, tags: Sequence[str]
+) -> None:
+    """Replace a document's tags with *tags*, in the caller's transaction (a queue attempt's catalog commit)."""
+    rows = _normalize_rows([{"document_id": document_id, "partition": partition, "tag": tag} for tag in tags])
+    await conn.execute(
+        "DELETE FROM topic_tags WHERE document_id = $1 AND partition = $2",
+        document_id,
+        partition,
+    )
+    if rows:
+        await conn.execute(
+            """
+            INSERT INTO topic_tags (document_id, partition, tag, normalized_tag)
+            SELECT $1, $2, tag, normalized_tag
+              FROM unnest($3::text[], $4::text[]) AS t(tag, normalized_tag)
+            """,
+            document_id,
+            partition,
+            [row["tag"] for row in rows],
+            [row["normalized_tag"] for row in rows],
+        )
 
 
 def _normalize_rows(tags: list[dict]) -> list[dict[str, str]]:
@@ -183,6 +154,9 @@ def _normalize_rows(tags: list[dict]) -> list[dict[str, str]]:
 def _normalize_display_tag(value: Any) -> str:
     if not isinstance(value, str):
         return ""
+    # A model's JSON can escape a NUL or half a surrogate pair, which Postgres
+    # refuses: that would fail the whole write, a queue commit included.
+    value = value.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
     return re.sub(r"\s+", " ", value).strip()[:80]
 
 
@@ -197,4 +171,4 @@ def _delete_count(result: str) -> int:
         return 0
 
 
-__all__ = ["PgTopicTagRepository"]
+__all__ = ["PgTopicTagRepository", "replace_topic_tags_on"]

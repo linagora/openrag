@@ -213,8 +213,7 @@ class LoaderConfig(ConfigMixin):
     file_fences: Literal["ray", "postgres"] = "ray"
     # Which runtime indexes files (#1582, #1598). ``ray``: the Ray worker
     # actors, as before. ``queue``: jobs in Postgres run by queue workers, and
-    # the startup neither starts nor joins Ray; refused until the API makes no
-    # Ray call either (#1602). Read once at startup: changing it
+    # no process starts or joins Ray (#1602). Read once at startup: changing it
     # is a full restart. Checked by ``core.config.indexing_backend``.
     indexing_backend: Literal["ray", "queue"] = "ray"
     mimetypes: MimetypesConfig = Field(default_factory=MimetypesConfig)
@@ -242,6 +241,12 @@ class LoaderConfig(ConfigMixin):
     # smaller is untouched.
     # 0 disables it.
     marker_max_page_megapixels: float = Field(default=16.0, ge=0)
+    # Image bytes one Marker document keeps for captioning, in MiB (#1533).
+    # Every page range's images wait in memory until the document's last range
+    # completes: past this, the images of each range that completes are dropped
+    # at once, uncaptioned, and the file is marked degraded at caption; its text
+    # is indexed in full. 0 keeps every image.
+    marker_max_image_mb_per_document: int = Field(default=512, ge=0)
     # PyMuPDF (the default PDF backend) is not thread-safe, so one shared thread
     # serializes every PDF in a worker. More than one worker, or a memory
     # ceiling, moves parsing into child processes, which lift that and take the

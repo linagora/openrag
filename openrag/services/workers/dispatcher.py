@@ -18,6 +18,8 @@ from core.models.catalog import (
     IndexationJob,
     reconcile_task_state,
 )
+from core.observability.ray_metrics import record_document_terminal
+from core.utils.consts import metadata_kept_on_replace
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
     ConflictError,
@@ -484,7 +486,22 @@ class WorkerDispatcher(FileOperations):
                 filename=task_details["metadata"].get("filename"),
                 user_id=task_details["user_id"],
             )
-            worker_metadata = dict(metadata)
+            # A replace keeps what the caller gave the previous version. Read
+            # only once the task is admitted, so no delete fits between the read
+            # and the write: one that ended before leaves no row, or the
+            # recreated one, to read; one that starts after sees the task and
+            # stops it before its catalog write. Under the fence too: a metadata
+            # update that ended before is kept, and with FILE_FENCES=postgres
+            # none can start until the task settles; without fences, one made
+            # meanwhile is still overwritten.
+            kept_metadata = (
+                metadata_kept_on_replace(await self._document_repo.get_file_metadata(file_id, partition))
+                if replace
+                else {}
+            )
+            # The request's keys win. The task's details above and the callback
+            # keep only those: the callback echoes what the caller sent.
+            worker_metadata = {**kept_metadata, **metadata}
             if claimed_content:
                 worker_metadata[CONTENT_CLAIM_TOKEN_METADATA_KEY] = content_claim_token
             submit_kwargs: dict[str, Any] = {
@@ -500,6 +517,8 @@ class WorkerDispatcher(FileOperations):
                 "callback_url": callback_url,
                 "callback_token": callback_token,
             }
+            if kept_metadata:
+                submit_kwargs["callback_metadata"] = dict(metadata)
             if metadata.get("object_key"):
                 # The worker reads, deletes and copies the upload by its key;
                 # ``path``, its ``source``, is read only without one.
@@ -862,6 +881,10 @@ class WorkerDispatcher(FileOperations):
                 raise ConflictError(
                     "Indexing has committed and cannot be cancelled.", code="INDEXING_ALREADY_COMMITTED"
                 )
+            if outcome == "cancelled":
+                # No task-state actor saw this one end; a running one is
+                # counted by the worker that stops it.
+                record_document_terminal(DocumentStatus.CANCELLED.value)
             return outcome in {"cancelled", "requested"}
         # Fetching the ref made this process borrow it, and a task already
         # settled returns below without reading it.

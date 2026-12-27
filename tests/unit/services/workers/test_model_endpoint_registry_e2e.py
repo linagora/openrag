@@ -292,7 +292,7 @@ async def test_worker_clients_are_labelled_with_their_endpoint_name(monkeypatch:
 
     llm_registry.register("e2e-recording-llm")(_RecordingLLM)
     # The contextualizer factory builds a cluster-wide Ray semaphore.
-    monkeypatch.setattr(semaphore_module, "inference_semaphore", lambda *_a, **_kw: object())
+    monkeypatch.setattr(semaphore_module, "llm_indexing_permits", lambda *_a, **_kw: object)
     try:
         settings = _settings()
         await _hydrate(
@@ -340,14 +340,22 @@ async def test_worker_clients_are_labelled_with_their_endpoint_name(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_without_ray_the_enrichers_share_the_processs_llm_semaphore(monkeypatch: pytest.MonkeyPatch):
-    """A queue worker bounds its contextualization and topic-tag calls itself, on the LLM limit."""
+async def test_without_ray_the_enrichers_take_the_limiters_llm_indexing_permits(monkeypatch: pytest.MonkeyPatch):
+    """A queue worker's contextualization and topic-tag calls each take an ``llm_indexing`` permit."""
+    from contextlib import nullcontext
+
     import services.inference.runtime as inference_runtime
     import services.workers.indexer_pool as indexer_pool
     from core.llm import llm_registry
 
-    monkeypatch.setattr(inference_runtime, "_process_local_semaphores", None)
-    inference_runtime.use_process_local_semaphores()
+    asked: list[str] = []
+
+    class _RecordingLimiter:
+        def permit(self, name):
+            asked.append(name)
+            return nullcontext()
+
+    monkeypatch.setattr(inference_runtime, "_concurrency_limiter", _RecordingLimiter())
     llm_registry.register("e2e-recording-llm")(_RecordingLLM)
     try:
         settings = _settings()
@@ -370,10 +378,9 @@ async def test_without_ray_the_enrichers_share_the_processs_llm_semaphore(monkey
     finally:
         llm_registry._registry.pop("e2e-recording-llm", None)
 
-    llm_semaphore = inference_runtime.inference_semaphore("llmSemaphore", settings.semaphore.llm_semaphore)
-    assert contextualizer._semaphore is llm_semaphore
-    assert tagger._semaphore is llm_semaphore
-    assert llm_semaphore._value == settings.semaphore.llm_semaphore
+    contextualizer._permit()
+    tagger._permit()
+    assert asked == ["llm_indexing", "llm_indexing"]
 
 
 def test_the_caption_vlm_is_labelled_default():

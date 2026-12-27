@@ -114,7 +114,9 @@ def test_each_child_loads_its_own_converter_and_converts_its_chunk():
 def test_the_chunks_go_to_the_loader_in_page_order():
     chunks = [_chunk(1, 2), _chunk(3, 4)]
 
-    assert DoclingBackend(_config()).join(chunks) is chunks
+    joiner = DoclingBackend(_config()).joiner("doc.pdf")
+
+    assert joiner.join([joiner.admit(chunk) for chunk in chunks]) == chunks
 
 
 def test_the_local_docling_engine_runs_the_docling_backend():

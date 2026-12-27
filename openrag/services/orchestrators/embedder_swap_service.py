@@ -53,6 +53,7 @@ from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerp
 from core.models.embedder_swap import EmbedderSwapStatus
 from core.utils.exceptions import ConflictError, PartitionNotFoundError, ValidationError, VDBError
 from core.utils.logging import get_logger
+from services.storage.committed_chunks import STAMP_FIELDS, drop_stale_rows
 from services.workers.embedder_provenance import embedder_provenance
 from services.workers.task_cancellation import count_active_indexing_tasks
 
@@ -88,6 +89,7 @@ class EmbedderSwapService:
         model_endpoint_repo: ModelEndpointRepository | None = None,
         refresh_endpoints: Callable[[], Awaitable[None]] | None = None,
         task_state_manager_factory: Callable[[], Any] | None = None,
+        count_unfinished_jobs: Callable[[str], Awaitable[int]] | None = None,
         task_lookup_timeout: float = 60.0,
         resume_interval: float = 60.0,
     ) -> None:
@@ -101,6 +103,8 @@ class EmbedderSwapService:
         self._model_endpoint_repo = model_endpoint_repo
         self._refresh_endpoints = refresh_endpoints
         self._task_state_manager_factory = task_state_manager_factory
+        # With the queue backend: a partition's unfinished queue jobs, in place of the Ray tasks.
+        self._count_unfinished_jobs = count_unfinished_jobs
         self._task_lookup_timeout = task_lookup_timeout
         self._resume_interval = resume_interval
         # Jobs running in this process, by partition.
@@ -290,8 +294,10 @@ class EmbedderSwapService:
         over_window = swap.get("chunks_over_window") or 0
         await self._progress(partition, run_id, files_total=done + len(files), files_done=done)
         for file in files:
-            over_window += await self._reembed_file(partition, file["file_id"], target, embedder, field, window)
-            done += 1
+            file_over_window = await self._reembed_file(partition, file["file_id"], target, embedder, field, window)
+            if file_over_window is not None:
+                over_window += file_over_window
+                done += 1
             # Doubles as the cancellation check: the update only applies to a
             # swap that is still running, and still this run.
             await self._progress(partition, run_id, files_done=done, chunks_over_window=over_window)
@@ -312,13 +318,28 @@ class EmbedderSwapService:
 
     async def _reembed_file(
         self, partition: str, file_id: str, target: str, embedder: Embedder, field: str, window: int | None
-    ) -> int:
-        """Re-embed one file's chunks into *field*; return how many exceed *window*."""
-        rows = await self._vector_store.query_chunks_by_filter(
+    ) -> int | None:
+        """Re-embed one file's chunks into *field*; return how many exceed *window*.
+
+        ``None`` for a file left as it was: it has chunks, none of the version the catalog holds.
+        """
+        stored = await self._vector_store.query_chunks_by_filter(
             self._collection,
             {"partition": partition, "file_id": file_id},
-            output_fields=["_id", "text", "token_count"],
+            output_fields=["_id", "text", "token_count", *STAMP_FIELDS],
         )
+        # An older version's chunks, left by a replacement whose cleanup hasn't run, are hidden from
+        # search whatever their vectors: embedding them would only cost the endpoint.
+        rows = await drop_stale_rows(self._document_repo, stored, partition=partition, file_id=file_id)
+        if stored and not rows:
+            # The catalog and the store disagree on this file, and search already hides it. Recorded as
+            # moved, it would have no vector in the new field and no later run would look at it again.
+            # Failing the swap instead would block the partition on one file nothing can embed.
+            logger.bind(partition=partition, file_id=file_id, target_embedder=target).warning(
+                "Not re-embedding a file: none of its chunks belong to the version in the catalog. It stays "
+                "recorded with its previous embedder; index it again"
+            )
+            return None
         over_window = _count_over_window(rows, window)
         if over_window:
             logger.bind(partition=partition, file_id=file_id, target_embedder=target, embedder_window=window).warning(
@@ -448,6 +469,8 @@ class EmbedderSwapService:
             raise _SwapStopped
 
     async def _count_active_indexing_tasks(self, partition: str) -> int:
+        if self._count_unfinished_jobs is not None:
+            return await self._count_unfinished_jobs(partition)
         if self._task_state_manager_factory is None:
             return 0
         return await count_active_indexing_tasks(

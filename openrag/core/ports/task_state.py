@@ -19,6 +19,7 @@ adapter that raises means the outcome is unknown, and the worker sends none.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -49,6 +50,10 @@ class TaskRef:
 
 
 class TaskStatePort(ABC):
+    def vector_write_guard(self, task: TaskRef) -> AbstractAsyncContextManager[None]:
+        """Keep a worker vector write visible to concurrent deletion."""
+        return nullcontext()
+
     @abstractmethod
     async def start(self, task: TaskRef) -> bool:
         """Mark the task running, before any work on its file.

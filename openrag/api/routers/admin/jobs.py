@@ -9,11 +9,70 @@ and the ``request.url_for`` link building.
 from typing import Annotated
 
 from api.dependencies.auth import current_user, require_admin
-from di.providers import get_job_service
+from core.config.indexing_backend import uses_ray
+from core.utils.exceptions import OpenRAGError
+from di.providers import get_config, get_job_service
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import JSONResponse
 
 router = APIRouter()
+
+
+@router.post(
+    "/fail-unserved",
+    description="""Fail the queue jobs a Ray backend will never run.
+
+For a deployment that went back from `INDEXING_BACKEND=queue` to `ray`: jobs still
+waiting in a lane have no worker, so they would stay `QUEUED` forever. Each ends
+`FAILED` with the retryable code `dependency_unavailable`, gives back its file
+fence, quota slot and content claim, and its failure callback is sent, once, as for any
+failed job. The callbacks go out in the background, some after this answer, and a request
+cut short doesn't lose them; one not sent yet when the API stops is lost, and its client
+has to poll.
+
+**Permissions:**
+- Requires admin role
+
+A job that already committed its file is left queued, and so is one whose locks
+stay busy. A committed job never ends `FAILED`: its file is indexed. Until it ends,
+it keeps its file locked: a replace, a metadata update or a copy into that file is
+refused with 409, if the API runs with `FILE_FENCES=postgres`: keep it on every replica
+until `remaining` is 0. With `ray` these requests are accepted. To finish it, run a queue worker for its lane
+(`python -m di.indexing_worker --lane <lane>`, with `FILE_FENCES=postgres`,
+`INDEXING_SECRETS_KEY` and `AUDIOLOADER=OpenAIAudioLoader`: it refuses to start with the
+default `LocalWhisperLoader`, even on the Ray backend) until `remaining` reaches 0. Stop
+it with SIGTERM, wait for it to exit, then call this route again: a job the worker had not finished is given back
+and counted again (after its 90 s lease, if the worker was killed). The worker ends the
+job `COMPLETED`. For a new file it first tries to add it to the workspaces the upload
+named; check them, since the job completes even if that fails. It does not
+remove what a replaced version left (its chunks and original). Deleting
+the file also ends the job, as `CANCELLED`, and removes the file.
+
+The uploads of the failed jobs are deleted by an API that runs with
+`FILE_FENCES=postgres`; with `ray` they stay in storage until one does.
+
+**Response:** `{"failed": <count>, "remaining": <count>, "complete": <bool>}`, `remaining`
+being the jobs still waiting in a lane. `complete` is `false` when the queue's sweeper kept
+its lock for the whole wait, so some jobs were not looked at: call the route again.
+Refused with 409 while the backend is `queue`, and when the API has no valid
+`INDEXING_SECRETS_KEY`. Set the one the queue ran with before calling: another valid key
+is not detected, and the callbacks then go out without their `Authorization` header, for
+good, since a failed job is not selected again.
+""",
+)
+async def fail_unserved_queue_jobs(
+    admin=Depends(require_admin),
+    service=Depends(get_job_service),
+    config=Depends(get_config),
+):
+    if not uses_ray(config):
+        raise OpenRAGError(
+            "The indexing backend is the queue: its jobs are served by the queue workers.",
+            code="INDEXING_BACKEND_IS_QUEUE",
+            status_code=409,
+        )
+    outcome = await service.fail_unserved_queue_jobs()
+    return {"failed": outcome.failed, "remaining": outcome.remaining, "complete": outcome.complete}
 
 
 @router.get(

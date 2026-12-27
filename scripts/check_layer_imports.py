@@ -27,9 +27,11 @@ Two third-party rules apply inside openrag/ as well:
 Ray is confined to the modules listed in RAY_MODULES (#1602): only they may
 import ray. A listed module that no longer imports Ray fails the guard too, so
 the list stays exact; a unit test pins it, so every change to it is seen in
-review. The guard sees import statements, not calls: a module
-that reaches Ray through an actor handle (``.remote()``) without importing it
-is the no-Ray acceptance test's to catch (#1602).
+review. A module can also reach Ray without importing it, by calling an actor
+through a handle it is given (``handle.method.remote()``, or ``.remote`` passed
+on for a helper to call): outside RAY_MODULES, only the modules in
+RAY_HANDLE_CALLERS may, and that list is kept exact the same way. This catches what the no-Ray acceptance test can't: a Ray call on a path
+it never runs.
 
 LangGraph only wires the chat workflows; the nodes call OpenRag's own LLM
 port with OpenAI-style message dicts, never LangChain's model layer.
@@ -117,6 +119,23 @@ RAY_MODULES: tuple[str, ...] = (
     "services/workers/retire_indexer_generation.py",  # an operator script that retires a Ray actor generation
 )
 
+#: The modules outside RAY_MODULES that call a Ray actor through a handle given
+#: to them (any read of ``.remote``, called there or not, or
+#: ``getattr(method, "remote")``), without importing Ray (#1602). Kept exact like RAY_MODULES: a listed module
+#: that stops calling one fails the guard, and tests/unit/test_layer_imports.py
+#: pins the list. Each note names what hands the module its actor, and what
+#: keeps that from happening on ``INDEXING_BACKEND=queue``.
+RAY_HANDLE_CALLERS: tuple[str, ...] = (
+    # The TaskStateManager, from di/container.py: passed on the Ray backend only. On the queue the service gets
+    # none and reads the jobs table.
+    "services/orchestrators/job_service.py",
+    # submit_task_failure, called by the Ray modules (dispatcher.py, indexer_pool.py, task_cancellation.py) and
+    # ray_task_state.py; the queue worker imports only its log helpers.
+    "services/workers/failure_reporting.py",
+    "services/workers/ray_task_state.py",  # the Ray backend's task state, built by indexer_pool.py for a Ray worker
+    "services/workers/worker_lease.py",  # a Ray worker's lease on its task, kept by indexer_pool.py
+)
+
 #: Third-party modules importable only under these openrag/ sub-paths: a
 #: directory, or a single .py file.
 CONFINED_THIRD_PARTY: dict[str, tuple[str, ...]] = {
@@ -175,6 +194,74 @@ def stale_confinements() -> list[str]:
                 stale.append(
                     f"{_place(sub_path)}  listed for {prefix} but no longer imports it: remove it from the list"
                 )
+    return stale
+
+
+def iter_actor_calls(tree: ast.AST):
+    """Yield the line of every read of ``.remote``, which reaches a Ray actor through a handle.
+
+    Called on the spot (``x.m.remote(...)``, ``.options(...).remote(...)``
+    included) or not: passed bare to a helper (``call(x.m.remote, timeout=1)``)
+    or stored, it is the same call, made elsewhere. ``getattr(x, "remote")`` too,
+    spelled so it can be checked for first. A docstring or a comment naming
+    ``.remote()`` is not a read, nor is assigning an attribute of that name.
+
+    What it doesn't see: a ``getattr`` whose name is computed, and a helper of a
+    Ray module called on a handle (``worker_lease._remote_method``). Those are
+    review's to catch.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr == "remote" and isinstance(node.ctx, ast.Load):
+                # Where ``remote`` is written, on a chain split over several lines.
+                yield node.end_lineno or node.lineno
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "remote"
+        ):
+            yield node.lineno
+
+
+def check_ray_calls(path: Path, tree: ast.AST) -> list[str]:
+    """Calls to a Ray actor outside RAY_MODULES and RAY_HANDLE_CALLERS, in an openrag/ file."""
+    try:
+        within = path.relative_to(OPENRAG).as_posix()
+    except ValueError:
+        return []
+    allowed = (*CONFINED_THIRD_PARTY["ray"], *RAY_HANDLE_CALLERS)
+    if any(_within(within, sub_path) for sub_path in allowed):
+        return []
+    rel = path.relative_to(REPO_ROOT)
+    return [
+        f"{rel}:{lineno}  calls a Ray actor (.remote) outside the Ray modules; "
+        "list it in RAY_HANDLE_CALLERS in scripts/check_layer_imports.py, with what keeps it off the queue backend"
+        for lineno in sorted(set(iter_actor_calls(tree)))
+    ]
+
+
+def stale_handle_callers() -> list[str]:
+    """RAY_HANDLE_CALLERS entries that no longer call an actor, no longer exist, or import Ray."""
+    stale: list[str] = []
+    for sub_path in RAY_HANDLE_CALLERS:
+        path = OPENRAG / sub_path
+        if sub_path in CONFINED_THIRD_PARTY["ray"]:
+            stale.append(f"{_place(sub_path)}  is in both Ray lists: keep it in RAY_MODULES only")
+            continue
+        if not path.is_file():
+            stale.append(f"{_place(sub_path)}  listed in RAY_HANDLE_CALLERS but missing: remove it from the list")
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        if next(iter_actor_calls(tree), None) is None:
+            stale.append(
+                f"{_place(sub_path)}  listed in RAY_HANDLE_CALLERS but no longer calls an actor: remove it from the list"
+            )
     return stale
 
 
@@ -317,6 +404,7 @@ def check_file(path: Path) -> list[str]:
             rel = path.relative_to(REPO_ROOT)
             violations.append(f"{rel}:{lineno}  {src_layer} -> {tgt_layer}  ({dotted})")
     violations.extend(check_third_party(path, tree))
+    violations.extend(check_ray_calls(path, tree))
     return violations
 
 
@@ -330,6 +418,7 @@ def main() -> int:
         for path in sorted(root.rglob("*.py")):
             all_violations.extend(check_file(path))
     all_violations.extend(stale_confinements())
+    all_violations.extend(stale_handle_callers())
 
     if all_violations:
         print("layer import violations:")

@@ -29,6 +29,11 @@ When `AUTH_TOKEN` is set:
    - `display_name`: `"Admin"`
    - `is_admin`: `True`
    - `token`: SHA-256 hash of the `AUTH_TOKEN` value
+3. If it exists, it writes the hash of `AUTH_TOKEN` as the admin's token, unless that value
+   is one the admin token had before and a newer `AUTH_TOKEN` replaced: a process still
+   holding a rotated-away value (an old pod during a rolling update) keeps the new token and
+   logs a warning. To rotate, pick a value never used before, then check that the old token
+   is refused: [it can still come back in some cases](/openrag/documentation/kubernetes/#rotating-a-secret).
 
 This admin user serves as the global entry point for bootstrapping the system.
 
@@ -203,6 +208,7 @@ matches.
 - When `SUPER_ADMIN_MODE=false`:
   - Admin privileges are **limited to admin-only operations** (user creation, actor management, etc.).
   - Data-level access (partitions/files) requires using a normal user account.
+- Either way, an admin can manage any partition's members (list, add, remove, change roles), so a partition no owner can reach is never stuck. Without `SUPER_ADMIN_MODE`, reading the partition still takes a membership, but an admin can add themselves as a member. `GET /partition/?include_non_member=true` lists, for an admin, the partitions they aren't a member of too: without a `role`, but with their stored settings (description, embedder, chat settings) and document count.
 
 ---
 

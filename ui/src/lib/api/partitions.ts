@@ -138,6 +138,12 @@ export async function listPartitions(): Promise<PartitionListResponse> {
   return { partitions: (res.partitions ?? []).map(_toRow) };
 }
 
+/** Admins only: also the partitions the caller isn't a member of, without a `role`, whose members an admin manages. */
+export async function listPartitionsIncludingNonMember(): Promise<PartitionListResponse> {
+  const res = await request<{ partitions: Record<string, unknown>[] }>(`${P}/?include_non_member=true`);
+  return { partitions: (res.partitions ?? []).map(_toRow) };
+}
+
 /** The user-scoped list IS `GET /partition/` (server filters by membership). */
 export const listCurrentUserPartitions = listPartitions;
 

@@ -1,7 +1,7 @@
 import { useMemo, useState, useCallback, useEffect } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Plus, Pencil, Trash2, Search, ArrowUpDown, ArrowUp, ArrowDown, CheckCircle, XCircle, Loader2, RefreshCw, ChevronLeft, ChevronRight, FilePlus, Info } from "lucide-react";
+import { Plus, Pencil, Trash2, Search, ArrowUpDown, ArrowUp, ArrowDown, CheckCircle, XCircle, Loader2, RefreshCw, ChevronLeft, ChevronRight, FilePlus, Info, Users } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -39,6 +39,7 @@ import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { DEFAULT_PAGE_SIZE } from "@/components/shared/data-table";
 import {
   listPartitions,
+  listPartitionsIncludingNonMember,
   createPartition,
   deletePartition,
 } from "@/lib/api/partitions";
@@ -63,11 +64,13 @@ function RowActions({
   partition,
   showUpload,
   showEdit,
+  showMembers,
   showDelete,
 }: {
   partition: PartitionResponse;
   showUpload: boolean;
   showEdit: boolean;
+  showMembers: boolean;
   showDelete: boolean;
 }) {
   const queryClient = useQueryClient();
@@ -104,6 +107,17 @@ function RowActions({
             title={`Edit ${partition.name}`}
           >
             <Pencil className="h-3.5 w-3.5" />
+          </Link>
+        </Button>
+      )}
+      {showMembers && (
+        <Button variant="ghost" size="icon-xs" asChild>
+          <Link
+            to={partitionDetailPath(partition.name)}
+            aria-label={`Manage members of ${partition.name}`}
+            title={`Manage members of ${partition.name}`}
+          >
+            <Users className="h-3.5 w-3.5" />
           </Link>
         </Button>
       )}
@@ -145,7 +159,7 @@ function SortButton({ label, active, direction, onClick }: { label: string; acti
 
 export default function PartitionListPage() {
   const queryClient = useQueryClient();
-  const { canManagePartitions, canConfigurePartition, canWrite } = usePermissions();
+  const { isAdmin, superAdmin, canManagePartitions, canConfigurePartition, canRead, canWrite } = usePermissions();
   const canDeletePartition = useCallback(
     (partition: PartitionResponse) =>
       partition.name !== DEFAULT_PARTITION_NAME && canConfigurePartition(partition.role),
@@ -188,9 +202,13 @@ export default function PartitionListPage() {
   // `GET /partition/` is already membership-scoped server-side (admins with
   // SUPER_ADMIN_MODE see all; regular users see their memberships), so a single
   // query serves both — canManagePartitions only gates the admin-only columns/fields below.
+  // An admin without SUPER_ADMIN_MODE also gets the partitions they aren't in, to
+  // manage their members; that wider list has its own key, since every other page
+  // reads ["partitions"] as the partitions the caller can read.
+  const includeNonMember = isAdmin && !superAdmin;
   const partitionsQuery = useQuery({
-    queryKey: ["partitions"],
-    queryFn: listPartitions,
+    queryKey: includeNonMember ? ["partitions", "include-non-member"] : ["partitions"],
+    queryFn: includeNonMember ? listPartitionsIncludingNonMember : listPartitions,
     refetchInterval: PARTITIONS_REFETCH_INTERVAL_MS,
   });
 
@@ -590,6 +608,11 @@ export default function PartitionListPage() {
                               {p.role?.toLowerCase()}
                             </Badge>
                           )}
+                          {canManagePartitions && !canRead(p.role) && (
+                            <Badge variant="outline" className="text-xs border-dashed text-muted-foreground">
+                              not a member
+                            </Badge>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell>
@@ -635,7 +658,8 @@ export default function PartitionListPage() {
                           <RowActions
                             partition={p}
                             showUpload={canWrite(p.role)}
-                            showEdit={canManagePartitions}
+                            showEdit={canManagePartitions && canRead(p.role)}
+                            showMembers={canManagePartitions && !canRead(p.role)}
                             showDelete={canDeletePartition(p)}
                           />
                         </TableCell>

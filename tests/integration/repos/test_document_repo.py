@@ -28,6 +28,21 @@ async def test_reconciliation_lookup_and_pages(postgres_store):
     assert await repo.list_indexed_documents("a", before=before, after="a2", limit=1) == []
 
 
+async def test_indexed_versions_pair_the_stamp_with_the_chunk_count(postgres_store):
+    partition = await _seed_partition(postgres_store, "versions")
+    repo = postgres_store.document_repo
+    stamp = datetime(2026, 12, 16, 9, 30, 12, 345678, tzinfo=UTC)
+    for file_id, count in (("counted", 3), ("uncounted", None)):
+        assert await repo.add_file_to_partition(
+            file_id=file_id, partition=partition, file_metadata={}, indexed_at=stamp, chunk_count=count
+        )
+
+    versions = await repo.get_indexed_versions([(partition, f) for f in ("counted", "uncounted", "absent")])
+
+    assert versions == {(partition, "counted"): (stamp, 3), (partition, "uncounted"): (stamp, None)}
+    assert await repo.get_indexed_versions([]) == {}
+
+
 async def _seed_partition(store: PostgresStore, name: str = "p") -> str:
     """``files`` has an FK to ``partitions``; the partition row must exist first."""
     await store.partition_repo.create_partition(name)

@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, IndexationJob
 from core.ports.task_state import TaskRef
+from core.utils.exceptions import FileFenceLostError
 from core.utils.failure_kind import Failure
 from services.workers.jobs_task_state import JobsTaskState
 
@@ -168,49 +169,93 @@ async def _tags(store, file_id: str) -> list[str]:
     return [row["tag"] for row in rows]
 
 
-async def _commit_file(store, job: IndexationJob) -> None:
-    """The catalog row the attempt committed; topic tags reference it."""
+async def _commit(store, job: IndexationJob, tags: list[str] | None, *, replace: bool = False) -> bool:
+    token = {"fence_holder_id": job.id, "queue_attempt": job.attempt, "queue_owner": job.lease_owner}
+    if replace:
+        return await store.document_repo.update_file_in_partition(
+            job.file_id, PARTITION, file_metadata={}, queue_topic_tags=tags, **token
+        )
+    return await store.document_repo.add_file_to_partition(
+        job.file_id, PARTITION, file_metadata={}, user_id=job.user_id, queue_topic_tags=tags, **token
+    )
+
+
+async def _previous_version(store, file_id: str) -> None:
+    """The file as an earlier job indexed it, with its tags."""
     await store.pool.execute(
-        "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, '{}'::jsonb, $3)",
-        job.file_id,
+        "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, '{}'::json, 'old')",
+        file_id,
         PARTITION,
-        job.id,
+    )
+    await store.topic_tag_repo.bulk_insert(
+        [{"document_id": file_id, "partition": PARTITION, "tag": tag} for tag in ("old", "Finance")]
     )
 
 
-async def _replace_tags(store, job: IndexationJob, tags: list[str]) -> bool:
-    return await store.topic_tag_repo.replace_for_queue_attempt(
-        job.file_id, PARTITION, tags, job_id=job.id, attempt=job.attempt, owner=job.lease_owner
+async def _reclaim(store, job: IndexationJob, *, owner: str = "worker-b") -> IndexationJob:
+    """The job's lease runs out; the sweeper requeues it and *owner* claims it."""
+    await store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
     )
-
-
-async def test_the_attempt_holding_its_job_replaces_the_topic_tags(postgres_store, running):
-    await _commit_file(postgres_store, running)
-    await postgres_store.topic_tag_repo.bulk_insert(
-        [{"document_id": running.file_id, "partition": PARTITION, "tag": tag} for tag in ("old", "Finance")]
+    await store.job_repo.sweep_queue()
+    await store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
     )
+    [current] = await store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner=owner, lease_seconds=90)
+    return current
 
-    assert await _replace_tags(postgres_store, running, ["finance", "risk"]) is True
+
+# One worker process has one lease owner: the same worker can reclaim its own job.
+@pytest.mark.parametrize("owner", ["worker-a", "worker-b"])
+async def test_a_file_committed_by_an_attempt_that_then_lost_its_job_has_its_topic_tags(postgres_store, running, owner):
+    """#1635: the attempt that takes the committed job over settles it without parsing, so it has no tags to write."""
+    assert await _commit(postgres_store, running, ["finance", "risk"])
+    current = await _reclaim(postgres_store, running, owner=owner)
+
+    assert await _state(postgres_store).complete(_task(current), []) == "completed"
 
     assert await _tags(postgres_store, running.file_id) == ["finance", "risk"]
-    assert await _replace_tags(postgres_store, running, []) is True
-    assert await _tags(postgres_store, running.file_id) == []
 
 
-async def test_a_stale_attempt_cannot_overwrite_its_successors_topic_tags(postgres_store, running):
-    """A's lease expires after its commit, B reclaims the job and writes its tags, then A resumes."""
-    await _commit_file(postgres_store, running)
-    await postgres_store.pool.execute(
-        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", running.id
-    )
-    await postgres_store.job_repo.sweep_queue()
-    await postgres_store.pool.execute(
-        "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = $1", running.id
-    )
-    [current] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90)
-    assert await _replace_tags(postgres_store, current, ["successor"]) is True
+async def test_a_replace_commits_its_topic_tags_over_the_previous_versions(postgres_store, running):
+    await _previous_version(postgres_store, running.file_id)
 
-    assert await _replace_tags(postgres_store, running, ["stale"]) is False
-    assert await _replace_tags(postgres_store, running, []) is False
+    assert await _commit(postgres_store, running, ["finance", " finance ", "risk"], replace=True)
 
+    assert await _tags(postgres_store, running.file_id) == ["finance", "risk"]
+
+
+@pytest.mark.parametrize(("tags", "left"), [([], []), (None, ["Finance", "old"])], ids=["cleared", "left-alone"])
+async def test_a_replace_without_topic_tags_clears_them_or_leaves_them(postgres_store, running, tags, left):
+    await _previous_version(postgres_store, running.file_id)
+
+    assert await _commit(postgres_store, running, tags, replace=True)
+
+    assert await _tags(postgres_store, running.file_id) == left
+
+
+async def test_a_stale_attempts_commit_leaves_the_topic_tags(postgres_store, running):
+    """The token refuses the commit, and its tags with it."""
+    await _previous_version(postgres_store, running.file_id)
+    current = await _reclaim(postgres_store, running)
+
+    with pytest.raises(FileFenceLostError):
+        await _commit(postgres_store, running, ["stale"], replace=True)
+    assert await _tags(postgres_store, running.file_id) == ["Finance", "old"]
+
+    assert await _commit(postgres_store, current, ["successor"], replace=True)
+    with pytest.raises(FileFenceLostError):
+        await _commit(postgres_store, running, ["stale"], replace=True)
     assert await _tags(postgres_store, running.file_id) == ["successor"]
+
+
+async def test_topic_tags_that_cannot_be_written_commit_nothing(postgres_store, running):
+    """One transaction: the file is never left committed without its tags."""
+    await postgres_store.pool.execute("ALTER TABLE topic_tags ADD CONSTRAINT refuse_risk CHECK (tag <> 'risk')")
+    try:
+        with pytest.raises(Exception, match="refuse_risk"):
+            await _commit(postgres_store, running, ["risk"])
+    finally:
+        await postgres_store.pool.execute("ALTER TABLE topic_tags DROP CONSTRAINT refuse_risk")
+
+    assert await postgres_store.document_repo.get_indexed_by_job(running.file_id, PARTITION) is None

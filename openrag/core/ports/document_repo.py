@@ -71,6 +71,13 @@ class DocumentRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def get_indexed_versions(
+        self, keys: Collection[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[datetime, int | None]]:
+        """Like ``get_indexed_documents``, with each file's ``chunk_count`` (None when unknown) from the same read."""
+        raise NotImplementedError
+
+    @abstractmethod
     async def list_indexed_documents(
         self, partition: str, *, before: datetime, after: str | None = None, limit: int = 500
     ) -> list[str]:

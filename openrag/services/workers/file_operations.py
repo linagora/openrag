@@ -13,6 +13,7 @@ from core.models.catalog import (
     INDEXING_TASK_ID_METADATA_KEY,
     FileFenceKind,
 )
+from core.models.chunk import chunk_generation, parse_indexed_at
 from core.utils import object_keys
 from core.utils.cancellation import wait_out
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
@@ -335,6 +336,13 @@ class FileOperations(IndexingDispatcher):
             )
             if fenced and revision != await self._document_repo.file_revision(file_id, partition):
                 raise changed_during_copy(file_id, partition)
+            # A failed replacement can leave both generations in the vector store.
+            source_stamp = parse_indexed_at(source_file_metadata.get("indexed_at"))
+            if source_stamp is not None:
+                current = [row for row in rows if parse_indexed_at(row.get("indexed_at")) == source_stamp]
+                # An older file's unmarked chunks can all differ from a backfilled
+                # catalog time, so then only marked chunks can be told to be stale.
+                rows = current or [row for row in rows if chunk_generation(row) is None]
             if not rows:
                 raise DocumentNotFoundError(f"No indexed chunks found for file '{file_id}' in partition '{partition}'.")
 

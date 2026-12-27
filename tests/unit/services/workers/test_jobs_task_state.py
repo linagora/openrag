@@ -372,3 +372,38 @@ async def test_a_stop_mid_report_whose_answer_is_lost_is_followed_up_too() -> No
             return _job_row("COMPLETED")
 
     assert await _stop_mid_report(_LostMidStop(), lambda state: state.complete(TASK, [])) == [DocumentStatus.COMPLETED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("report", "jobs", "counted"),
+    [
+        ("complete", _Jobs(settled="settled"), ["COMPLETED"]),
+        ("complete", _Jobs(settled="stale"), []),
+        ("complete", _Jobs(settled="committed"), []),
+        ("complete", _Jobs(settled="deleted"), ["CANCELLED"]),
+        ("fail", _Jobs(failed="failed"), ["FAILED"]),
+        ("fail", _Jobs(failed="poisoned"), ["FAILED"]),
+        ("fail", _Jobs(failed="requeued"), []),
+        ("fail", _Jobs(failed="cancelled"), ["CANCELLED"]),
+        ("fail", _Jobs(failed="stale"), []),
+        ("start", _Jobs(renewed={"job-1": True}), ["CANCELLED"]),
+        ("start", _Jobs(), []),
+    ],
+)
+async def test_each_end_a_report_makes_is_counted_once(monkeypatch, report: str, jobs: _Jobs, counted: list) -> None:
+    """#1601: without Ray there is no task-state actor to count ends; the report that ended the job does."""
+    import services.workers.jobs_task_state as module
+
+    seen: list[str] = []
+    monkeypatch.setattr(module, "record_document_terminal", seen.append)
+    state = JobsTaskState(jobs, lease_seconds=90)
+
+    if report == "complete":
+        await state.complete(TASK, [])
+    elif report == "fail":
+        await state.fail(TASK, FAILURE, "tb", "reason")
+    else:
+        await state.start(TASK)
+
+    assert seen == counted

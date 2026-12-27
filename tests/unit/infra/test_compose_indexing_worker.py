@@ -30,6 +30,22 @@ def test_the_worker_publishes_nothing_and_does_not_answer_for_the_api() -> None:
     assert worker["networks"] == {"default": {}}
 
 
+def test_prometheus_scrapes_every_worker_on_its_metrics_port_with_the_api_bearer() -> None:
+    """#1601: without Ray the ingestion metrics are recorded in the worker. A scrape on another port, or without the
+    bearer, leaves the ingestion panels and OpenRagIngestFailureRate reading nothing."""
+    from di.indexing_worker import DEFAULT_METRICS_PORT
+
+    config = yaml.safe_load((COMPOSE_DIR / "prometheus/prometheus.yml").read_text(encoding="utf-8"))
+    jobs = {job["job_name"]: job for job in config["scrape_configs"]}
+    worker = jobs["openrag-indexing-worker"]
+
+    assert worker["authorization"] == jobs["openrag"]["authorization"]
+    assert worker["dns_sd_configs"] == [{"names": ["indexing-worker-cpu"], "type": "A", "port": DEFAULT_METRICS_PORT}]
+    assert "--metrics-port" not in _services()["indexing-worker-cpu"]["command"]
+    # OpenRagTargetDown watches job=~".*openrag.*".
+    assert re.fullmatch(".*openrag.*", worker["job_name"])
+
+
 def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     """A job still running past --shutdown-grace is cleaned up and given back before Compose kills the worker (#1103).
 
@@ -95,3 +111,15 @@ def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
         assert "s3-bucket" in s3[name]["depends_on"]
         assert logging[name]["environment"]["LOG_FORMAT"] == "json"
         assert re.fullmatch(kept, name)
+
+
+def test_the_worker_alone_sends_audio_to_the_speech_to_text_endpoint() -> None:
+    """The local Whisper loader runs on Ray. Set on the worker, not in the shared env file, a Ray API keeps its own."""
+    services = _services()
+    worker_env = services["indexing-worker-cpu"]["environment"]
+    api_env = services["openrag"]["environment"]
+
+    assert worker_env["AUDIOLOADER"] == "OpenAIAudioLoader"
+    assert "AUDIOLOADER" not in api_env
+    # The worker keeps the env every API variant shares.
+    assert {key: value for key, value in worker_env.items() if key != "AUDIOLOADER"}.items() <= api_env.items()

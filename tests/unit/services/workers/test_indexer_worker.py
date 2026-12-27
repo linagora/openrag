@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -203,8 +204,6 @@ class FakeTopicTagRepo:
     def __init__(self) -> None:
         self.deleted: list[tuple[str, str]] = []
         self.inserted: list[list[dict[str, str]]] = []
-        self.queue_replaced: list[tuple[str, str, list[str], dict[str, Any]]] = []
-        self.attempt_holds_job = True
 
     async def delete_by_document(self, document_id: str, partition: str) -> int:
         self.deleted.append((document_id, partition))
@@ -213,10 +212,6 @@ class FakeTopicTagRepo:
     async def bulk_insert(self, tags: list[dict]) -> int:
         self.inserted.append(tags)
         return len(tags)
-
-    async def replace_for_queue_attempt(self, document_id: str, partition: str, tags: list[str], **token: Any) -> bool:
-        self.queue_replaced.append((document_id, partition, tags, token))
-        return self.attempt_holds_job
 
 
 # ---------------------------------------------------------------------------
@@ -1413,6 +1408,67 @@ async def test_process_file_success_sends_callback_with_status_and_metadata(
     callback_mock.assert_awaited_once_with(
         "https://cozy.example.com/callback", "p", "f1", "success", metadata, callback_token=None
     )
+
+
+@pytest.mark.asyncio
+async def test_a_replace_stores_the_metadata_indexed_and_echoes_the_callers_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+    processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
+    chunks = [Chunk(id="c1", text="content", partition="p")]
+    repo = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(_fake_tsm()), document_repo=repo
+    )
+    callback_mock = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
+    sent = {"file_id": "f1", "author": "alice"}
+
+    await worker.process_file(
+        task_id="t-cb-replace",
+        path=str(path),
+        metadata={**sent, "doc_rev": "3-abc"},
+        partition="p",
+        replace=True,
+        callback_url="https://cozy.example.com/callback",
+        callback_metadata=sent,
+    )
+
+    assert repo.update_calls[0]["file_metadata"]["doc_rev"] == "3-abc"
+    callback_mock.assert_awaited_once_with(
+        "https://cozy.example.com/callback", "p", "f1", "success", sent, callback_token=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_replace_echoes_the_callers_own_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "empty.txt"
+    path.write_bytes(b"")
+    worker = IndexerWorker(
+        pipeline=_make_pipeline(ProcessedDocument(document_id="d1", text_blocks=[]), []),
+        task_state=RayTaskState(_fake_tsm()),
+        document_repo=FakeDocumentRepo(),
+    )
+    callback_mock = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
+    sent = {"file_id": "f1"}
+
+    with pytest.raises(NoIndexableContentError):
+        await worker.process_file(
+            task_id="t-cb-replace-failed",
+            path=str(path),
+            metadata={**sent, "doc_rev": "3-abc"},
+            partition="p",
+            replace=True,
+            callback_url="https://cozy.example.com/callback",
+            callback_metadata=sent,
+        )
+
+    assert callback_mock.await_args.args[3:] == ("error", sent)
 
 
 @pytest.mark.asyncio
@@ -2887,9 +2943,15 @@ QUEUE_OWNER = "host-1-abc"
 class _QueueJobs:
     def __init__(self, *, cancel_requested: bool = False, settled: str = "settled", failed: str = "failed") -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.vector_writes: list[dict[str, Any]] = []
         self._cancel_requested = cancel_requested
         self._settled = settled
         self._failed = failed
+
+    @asynccontextmanager
+    async def vector_write_guard(self, **kwargs: Any):
+        self.vector_writes.append(kwargs)
+        yield
 
     async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
         self.calls.append(("heartbeat_jobs", kwargs))
@@ -2954,6 +3016,8 @@ async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its
     assert chunks[0].metadata[INDEXING_ATTEMPT_METADATA_KEY] == 2
     [commit] = docs.add_calls
     assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
+    [write] = jobs.vector_writes
+    assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
     assert commit["quota_reservation_id"] == "job-1"
     assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
     assert jobs.calls[1][1] == {
@@ -2975,44 +3039,45 @@ class _TaggingPipeline:
 
 
 @pytest.mark.asyncio
-async def test_a_queue_attempt_replaces_its_topic_tags_under_its_token(tmp_path, callbacks) -> None:
-    """The tags go through the guarded replace, never the unguarded delete and insert."""
+@pytest.mark.parametrize("replace", [False, True], ids=["new-file", "replace"])
+async def test_a_queue_attempt_commits_its_topic_tags_with_the_file(tmp_path, callbacks, replace) -> None:
+    """#1635: in the catalog write, and never again after it."""
     tags = FakeTopicTagRepo()
+    docs = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_TaggingPipeline(),
         task_state=JobsTaskState(_QueueJobs(), lease_seconds=90),
-        document_repo=FakeDocumentRepo(),
+        document_repo=docs,
         topic_tag_repo=tags,
     )
 
-    await _run_queue_attempt(worker, tmp_path)
+    await _run_queue_attempt(worker, tmp_path, replace=replace)
 
-    assert tags.queue_replaced == [
-        ("f1", "p", ["finance", "risk"], {"job_id": "job-1", "attempt": 2, "owner": QUEUE_OWNER})
-    ]
+    [commit] = docs.update_calls if replace else docs.add_calls
+    assert commit["queue_topic_tags"] == ["finance", "risk"]
     assert (tags.deleted, tags.inserted) == ([], [])
     assert callbacks.statuses == ["success"]
 
 
 @pytest.mark.asyncio
-async def test_a_stale_attempt_leaves_the_topic_tags_to_its_successor(tmp_path, callbacks) -> None:
-    """Its lease expired after its commit: the guarded replace refuses, and the run ends stale, quietly."""
-    tags = FakeTopicTagRepo()
-    tags.attempt_holds_job = False
-    jobs = _QueueJobs(settled="stale")
+@pytest.mark.parametrize(
+    ("indexation_config", "committed"),
+    [({"enable_topic_tagging": False}, []), ({}, []), ({"enable_topic_tagging": True}, None), (None, None)],
+    ids=["disabled", "key-absent", "enabled-but-none-made", "no-config"],
+)
+async def test_an_untagged_queue_attempt_clears_or_leaves_the_files_tags(
+    tmp_path, callbacks, indexation_config, committed
+) -> None:
+    """Tagging off clears an earlier version's tags; a run that made none leaves them, as on Ray."""
+    docs = FakeDocumentRepo()
     worker = IndexerWorker(
-        pipeline=_TaggingPipeline(),
-        task_state=JobsTaskState(jobs, lease_seconds=90),
-        document_repo=FakeDocumentRepo(),
-        topic_tag_repo=tags,
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(_QueueJobs(), lease_seconds=90), document_repo=docs
     )
 
-    await _run_queue_attempt(worker, tmp_path)
+    await _run_queue_attempt(worker, tmp_path, indexation_config=indexation_config)
 
-    assert len(tags.queue_replaced) == 1
-    assert (tags.deleted, tags.inserted) == ([], [])
-    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
-    assert callbacks.statuses == []
+    [commit] = docs.add_calls
+    assert commit.get("queue_topic_tags") == committed
 
 
 @pytest.mark.asyncio

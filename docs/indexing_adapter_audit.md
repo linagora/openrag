@@ -35,7 +35,9 @@ driver's error as `__cause__`.
   becomes transient only once it is shown to be): a `TimeoutError` asyncpg's protocol did not raise (a
   connect timeout, a pool acquire). Two are translated, each told apart by where it was
   raised rather than by its message: the client's `command_timeout`, as `PostgresError`
-  (`transient`), since it is the server's `statement_timeout` seen from the client; and the
+  (`transient`), since it is the server's `statement_timeout` seen from the client (except
+  while a queue attempt asks to write its vectors, `vector_write_guard`: there it is
+  `PostgresUnavailableError`, so the job waits uncharged); and the
   `OSError("Multiple exceptions: ...")` asyncio raises, with no `errno`, when every address
   of a host refuses asyncpg's connection, as `PostgresUnavailableError`.
 - **A session dropped while idle** between two commands raises asyncpg's

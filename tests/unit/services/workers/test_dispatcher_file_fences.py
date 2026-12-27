@@ -193,6 +193,60 @@ async def test_without_postgres_fences_the_worker_gets_no_holder() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_replace_reads_the_metadata_it_keeps_under_its_fence() -> None:
+    fences = InMemoryFileFences()
+    repo = _document_repo()
+    held_while_read: list[FileFence | None] = []
+
+    async def read(file_id, partition):
+        held_while_read.append(fences.holder())
+        return {"title": "Annual report"}
+
+    repo.get_file_metadata = AsyncMock(side_effect=read)
+    pool = MagicMock()
+    pool.submit = _remote_mock([object()])
+
+    task_id = await _upload(_dispatcher(fences, document_repo=repo, pool=pool), replace=True)
+
+    [fence] = held_while_read
+    assert (fence.kind, fence.holder_id) == (FileFenceKind.INDEX, task_id)
+    assert pool.submit.remote.call_args.kwargs["metadata"]["title"] == "Annual report"
+
+
+@pytest.mark.asyncio
+async def test_a_replace_refused_by_a_metadata_update_reads_nothing() -> None:
+    fences = InMemoryFileFences()
+    fences.hold(FileFenceKind.METADATA, "update-1")
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(return_value={"title": "Annual report"})
+
+    with pytest.raises(ConflictError):
+        await _upload(_dispatcher(fences, document_repo=repo), replace=True)
+
+    repo.get_file_metadata.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_replace_whose_read_fails_settles_its_task_and_releases_its_claim_and_fence() -> None:
+    fences = InMemoryFileFences()
+    tsm = _task_state_manager()
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(side_effect=OSError("catalog down"))
+    pool = MagicMock()
+    pool.submit = _remote_mock([object()])
+
+    with pytest.raises(OSError):
+        await _upload(_dispatcher(fences, tsm=tsm, document_repo=repo, pool=pool), replace=True, content_sha256="abc")
+
+    # Read once admitted, so the admitted task is settled rather than left queued.
+    tsm.set_queued_details_v2.remote.assert_awaited_once()
+    tsm.set_failed_if_not_cancelled.remote.assert_awaited_once()
+    repo.release_content_sha256_claim.assert_awaited_once()
+    assert fences.holder() is None
+    pool.submit.remote.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replace", [False, True])
 async def test_a_file_being_indexed_is_refused_with_the_running_task(replace: bool) -> None:
     fences = InMemoryFileFences()

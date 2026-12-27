@@ -135,7 +135,7 @@ Represents an indexed file belonging to a partition.
 | `file_metadata`  | JSON | Additional metadata (format, size, etc.) |
 | `relationship_id` | String (nullable, indexed) | Groups related documents (e.g., email thread ID, folder path) |
 | `parent_id`       | String (nullable, indexed) | Points to hierarchical parent (e.g., parent email) |
-| `indexed_by_job`  | String (nullable) | UNRELEASED: the Postgres queue job whose commit wrote this row. A retried attempt that finds its own job here settles without indexing again |
+| `indexed_by_job`  | String (nullable) | 2.3.8: the Postgres queue job whose commit wrote this row. A retried attempt that finds its own job here settles without indexing again |
 
 **Indexes:**
 - `ix_relationship_partition (relationship_id, partition_name)` — enables efficient relationship queries
@@ -215,7 +215,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `started_at`     | DateTime (tz, nullable) | When a worker picked the task up (queue wait is `started_at - created_at`) |
 | `completed_at`   | DateTime (tz, nullable) | When the task settled |
 
-UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NULL` and leaves them at their defaults.
+2.3.8: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NULL` and leaves them at their defaults.
 
 | Column          | Type | Description |
 |------------------|------|-------------|
@@ -253,7 +253,7 @@ UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NU
 - A terminal row never reopens: once `COMPLETED`, `FAILED` or `CANCELLED`, later writes cannot change its `status`, `error` or `completed_at`
 - At startup and every 2 minutes, a non-terminal row whose task the `TaskStateManager` no longer knows, and that has not been updated for 5 minutes, is marked `FAILED` as interrupted by a restart
 - Terminal rows are deleted 30 days after they settle
-- UNRELEASED, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`. A job whose catalog commit happened (`files.indexed_by_job`) only ends `COMPLETED`: a failure after the commit is retried, uncharged, until the steps left are done. The one exception is a delete of its file: while the delete holds the file's fence, the job ends `CANCELLED` (`deleted`) instead of going back to the queue
+- 2.3.8, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`. A job whose catalog commit happened (`files.indexed_by_job`) only ends `COMPLETED`: a failure after the commit is retried, uncharged, until the steps left are done. The one exception is a delete of its file: while the delete holds the file's fence, the job ends `CANCELLED` (`deleted`) instead of going back to the queue
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

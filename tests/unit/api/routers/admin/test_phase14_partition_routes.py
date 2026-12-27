@@ -4,7 +4,9 @@ from typing import Any
 
 import pytest
 from api.dependencies.auth import (
+    current_user_partitions,
     partitions_with_details,
+    require_partition_member_manager,
     require_partition_owner,
     require_partition_viewer,
 )
@@ -54,11 +56,17 @@ class MissingPartitionConfigService:
     """Service double without Phase 14 config methods."""
 
 
+def _no_memberships() -> list[dict[str, Any]]:
+    return []
+
+
 def _build_app(service) -> FastAPI:
     """Build a small app with partition routes and fake dependencies."""
     app = FastAPI()
     app.include_router(partitions.router, prefix="/partition")
     app.dependency_overrides[require_partition_owner] = lambda: {"id": "admin", "is_admin": True}
+    app.dependency_overrides[require_partition_member_manager] = lambda: {"id": "admin", "is_admin": True}
+    app.dependency_overrides[current_user_partitions] = _no_memberships
     app.dependency_overrides[require_partition_viewer] = lambda: {"id": "admin", "is_admin": True}
     app.dependency_overrides[get_partition_service] = lambda: service
     return app
@@ -218,7 +226,7 @@ async def test_list_partition_member_candidates_rejects_non_owner(async_client_f
             detail="Partition owner role required",
         )
 
-    app.dependency_overrides[require_partition_owner] = reject_non_owner
+    app.dependency_overrides[require_partition_member_manager] = reject_non_owner
 
     async with async_client_factory(app) as client:
         response = await client.get(
@@ -459,3 +467,71 @@ async def test_remove_owner_with_another_owner_returns_204(async_client_factory)
 
     assert response.status_code == 204
     assert mrepo.removed == [1]
+
+
+def test_member_routes_and_only_they_take_the_member_manager_check():
+    """#287: every member route lets an admin in; no other partition route does."""
+
+    def calls(dependant):
+        for dep in dependant.dependencies:
+            yield dep.call
+            yield from calls(dep)
+
+    routes = {
+        (method, route.path): set(calls(route.dependant))
+        for route in partitions.router.routes
+        for method in route.methods
+    }
+    managed = {key for key, deps in routes.items() if require_partition_member_manager in deps}
+    assert managed == {
+        ("GET", "/{partition}/users"),
+        ("GET", "/{partition}/users/candidates"),
+        ("POST", "/{partition}/users"),
+        ("DELETE", "/{partition}/users/{user_id}"),
+        ("PATCH", "/{partition}/users/{user_id}"),
+    }
+    assert not any(require_partition_owner in routes[key] for key in managed)
+
+
+class _LogSpy:
+    def __init__(self) -> None:
+        self.records: list[tuple[dict, str]] = []
+        self._bound: dict = {}
+
+    def bind(self, **kwargs):
+        self._bound = kwargs
+        return self
+
+    def info(self, message: str) -> None:
+        self.records.append((self._bound, message))
+
+
+@pytest.mark.parametrize(
+    ("user_partitions", "logged"),
+    [
+        ([], True),
+        ([{"partition": "default", "role": "editor"}], True),
+        ([{"partition": "default", "role": "owner"}], False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_member_change_by_a_non_owner_is_logged(monkeypatch, async_client_factory, user_partitions, logged):
+    """#287: an admin who doesn't own the partition, member or not, leaves a record of each change; an owner doesn't."""
+    spy = _LogSpy()
+    monkeypatch.setattr(partitions, "logger", spy)
+    mrepo = _MemberRouteMembershipRepo(owners={1, 2})
+    app = _build_member_app(mrepo)
+    app.dependency_overrides[current_user_partitions] = lambda: user_partitions
+    async with async_client_factory(app) as client:
+        response = await client.delete("/partition/default/users/2")
+
+    assert response.status_code == 204
+    if logged:
+        assert spy.records == [
+            (
+                {"actor_user_id": "admin", "partition": "default", "change": "remove", "user_id": 2},
+                "Partition members changed by an admin who is not an owner",
+            )
+        ]
+    else:
+        assert spy.records == []

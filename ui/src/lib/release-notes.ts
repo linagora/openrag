@@ -18,27 +18,28 @@ export interface Release {
  * dialog content are derived from it.
  */
 export const releaseNotes: Release = {
-  version: "2.3.7",
-  date: "2026-12-02",
+  version: "2.3.8",
+  date: "2026-12-22",
   summary:
-    "OpenRAG 2.3.7 has the same features as 2.3.6: it indexes OpenDocument files (.odt, .odp) and legacy Excel workbooks (.xls), adds workspaces to the admin console, and makes large files, file quotas and the bundled proxy more reliable. It also ships additional fixes for the bundled reranker and Chainlit workspaces.",
+    "OpenRAG 2.3.8 uses less memory on large PDFs, keeps a file's metadata when the file is replaced, and can store uploaded files in an S3-compatible bucket. It also makes OIDC sign-in and failed-login lockouts more reliable.",
 
   newFeatures: [
-    "Workspaces can be created and managed in the admin console, and a chat can be scoped to one.",
-    "OpenDocument text and presentation files (.odt, .odp) and legacy Excel workbooks (.xls) can now be indexed, and charts in .xlsx workbooks become searchable text.",
-    "The model endpoint form lists the models the endpoint serves.",
-    "Large files no longer fail when their chunks are written to Milvus, and file quotas hold when several uploads arrive at once.",
-    "The Jobs page shows running jobs' stage in every tab, and a partial batch upload keeps its failed files listed.",
-    "A chat message or file containing a very long unbroken run of characters no longer slows down the API for other requests.",
-    "Fixed in 2.3.7: with Docker Compose, the bundled reranker loads its default model at a revision Infinity 0.0.77 can read, so it starts again after downloading the model. RERANKER_REVISION picks another revision. On Kubernetes, see the 2.3.7 section of the upgrade guide.",
-    "Fixed in 2.3.7: Chainlit no longer reports a workspace loading error for partitions created before partition names were restricted. Such partitions cannot hold workspaces, so the selector skips them.",
+    "Uploaded files can be kept in a bucket of an S3-compatible store instead of on disk. A script copies the files already uploaded.",
+    "Administrators can manage the members of any partition without being a member of it.",
+    "Replacing a file keeps its metadata, including its creation date and title.",
+    "Large PDFs use less memory with Marker, and a very long PDF no longer holds back the shorter ones waiting behind it.",
+    "Search no longer returns passages from an earlier version of a replaced file.",
+    "Spreadsheets can be downloaded from a chat answer's sources.",
+    "An indexing callback says what failed and whether sending the same file again can help.",
+    "A failed-login lockout no longer blocks valid generated API tokens or OIDC sessions from the same address.",
+    "Logging out of Chat ends the OpenRAG session on the server, and OIDC logins keep working after the identity provider changes its signing key.",
   ],
   breakingChange: {
-    title: "From 2.3.5 or earlier: recreate the Docker Compose network and check credentials",
+    title: "Stop indexing before you upgrade",
     description:
-      "Compose now trusts only the bundled admin UI proxy for forwarded client addresses, which requires recreating the project network once. Service credentials are checked before PostgreSQL, MinIO and Milvus start: an empty one stops the service, a published or too short one stops it unless ALLOW_INSECURE_SECRETS=true. Compose reads the API's environment file from OPENRAG_ENV_FILE and ignores SHARED_ENV. The default similarity threshold is now 0.2. Every Chainlit user logs in again once after the upgrade.",
+      "Database migrations change how uploaded files are recorded, so the previous release must be stopped, with its indexing finished, before they run. The multiQuery and HyDE retrievers are removed: every query is searched once. Replacing a file no longer drops the metadata keys the request leaves out. Every PDF parser converts only the first 2,000 pages. On Kubernetes, the chart pins the bundled PostgreSQL to version 18 and refuses a POSTGRES_AUTO_CREATE_DB that disagrees with autoCreateDatabase.",
     action:
-      "Read the 2.3.6 sections of the upgrade guide before upgrading. On Compose, run docker compose down then docker compose up -d once, with the same files and profiles and without -v. On a shared Ray cluster, stop uploads and wait for queued indexing to finish first. If Chainlit chat history is persisted, run the Chainlit migration from the upgrade guide after stopping the old release and before starting the new one.",
+      "Read the 2.3.8 sections of the upgrade guide before upgrading, and the 2.3.6 sections too when coming from 2.3.5 or earlier. Stop uploads and wait until no indexing task is active, then stop every API and MCP server of the previous release. On a shared Ray cluster, recreate the Ray pods or retire the previous indexer actors. With OIDC, if the API or PostgreSQL does not run in UTC, empty the oidc_sessions table before starting the new release. A rollback needs a database downgrade first.",
   },
 };
 

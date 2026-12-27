@@ -88,6 +88,15 @@ class SlotReleaseBusyError(Exception):
     """
 
 
+#: Serialises :meth:`PgUserRepository.ensure_admin_user` across processes
+#: booting together, the first boot included: there is no admin row to lock yet.
+_ADMIN_USER_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.admin_user'))"
+
+_SET_LAST_AUTH_TOKEN_SQL = """
+    INSERT INTO last_auth_token (id, token_hash) VALUES (1, $1)
+    ON CONFLICT (id) DO UPDATE SET token_hash = EXCLUDED.token_hash
+"""
+
 #: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
 #: booting together. Transaction-scoped: released on commit or rollback.
 _SEED_USERS_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.seed_users'))"
@@ -903,12 +912,28 @@ class PgUserRepository(UserRepository):
 
         Ensures ``users.id = 1`` exists with ``is_admin = TRUE`` and the
         token hash matching ``admin_token``. Generates a token if none
-        is supplied. Returns whichever plaintext token is now valid.
+        is supplied. Returns whichever plaintext token is now valid, or ``""``
+        when the stored one is kept and its plaintext is not known here.
+
+        A new ``admin_token`` retires the stored hash and the last
+        ``AUTH_TOKEN`` written (``last_auth_token``; the two differ after a
+        ``regenerate_token``). A token in ``retired_admin_tokens`` never
+        replaces the stored one: after a rotation, a process still holding the
+        previous ``AUTH_TOKEN`` (an old pod in a rolling update) leaves the new
+        one in place. ``regenerate_token`` itself retires nothing, so the same
+        ``AUTH_TOKEN`` still overrides the regenerated token at the next startup.
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                existing = await conn.fetchrow("SELECT id, token FROM users WHERE id = 1")
+                # Processes starting together with different values apply them
+                # one at a time, each seeing what the last one did. FOR UPDATE
+                # also holds off a regenerate_token call on the admin row.
+                await conn.execute(_ADMIN_USER_LOCK_SQL)
+                existing = await conn.fetchrow("SELECT id, token FROM users WHERE id = 1 FOR UPDATE")
                 if existing is None:
+                    # A retired AUTH_TOKEN is used here too: there is no newer
+                    # token to protect, and nobody would learn a generated one
+                    # (startup drops the return value).
                     plaintext = admin_token or f"or-{secrets.token_hex(16)}"
                     await conn.execute(
                         """
@@ -922,32 +947,50 @@ class PgUserRepository(UserRepository):
                     await conn.execute(
                         "SELECT setval(pg_get_serial_sequence('users','id'), GREATEST(1, (SELECT MAX(id) FROM users)))"
                     )
+                    if admin_token:
+                        await conn.execute(_SET_LAST_AUTH_TOKEN_SQL, _hash_token(admin_token))
                     return plaintext
-                if admin_token:
-                    # Operator-provided AUTH_TOKEN is authoritative: keep DB in sync.
-                    # A managed account holding the same hash (both secrets read
-                    # from one OpenBao key by mistake) would fail the unique index
-                    # and keep the API at 503. AUTH_TOKEN wins over a seed entry
-                    # (_resolve_seed_tokens), so the managed row loses it here.
-                    cleared = await conn.fetch(
-                        "UPDATE users SET token = NULL WHERE token = $1 AND managed_by_config AND id <> 1 RETURNING id",
-                        _hash_token(admin_token),
+                if not admin_token:
+                    # AUTH_TOKEN unset: preserve the previously stored token (and
+                    # any /users/{id}/regenerate_token rotation) instead of
+                    # silently invalidating every admin client on each restart.
+                    await conn.execute("UPDATE users SET is_admin = TRUE WHERE id = 1")
+                    return ""
+                token_hash = _hash_token(admin_token)
+                if existing["token"] != token_hash and await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM retired_admin_tokens WHERE token_hash = $1)", token_hash
+                ):
+                    logger.warning(
+                        f"{ADMIN_TOKEN_ENV_VAR} was the admin token before and has been replaced: the stored "
+                        f"token is kept. To change the admin token, set {ADMIN_TOKEN_ENV_VAR} to a value not used before"
                     )
-                    for row in cleared:
-                        logger.bind(user_id=row["id"]).warning(
-                            f"{ADMIN_TOKEN_ENV_VAR} is also the token of a managed account: "
-                            "its token is cleared, the admin keeps it"
-                        )
+                    await conn.execute("UPDATE users SET is_admin = TRUE WHERE id = 1")
+                    return ""
+                # Operator-provided AUTH_TOKEN is authoritative: keep DB in sync.
+                # A managed account holding the same hash (both secrets read
+                # from one OpenBao key by mistake) would fail the unique index
+                # and keep the API at 503. AUTH_TOKEN wins over a seed entry
+                # (_resolve_seed_tokens), so the managed row loses it here.
+                cleared = await conn.fetch(
+                    "UPDATE users SET token = NULL WHERE token = $1 AND managed_by_config AND id <> 1 RETURNING id",
+                    token_hash,
+                )
+                for row in cleared:
+                    logger.bind(user_id=row["id"]).warning(
+                        f"{ADMIN_TOKEN_ENV_VAR} is also the token of a managed account: "
+                        "its token is cleared, the admin keeps it"
+                    )
+                last_auth_token = await conn.fetchval("SELECT token_hash FROM last_auth_token")
+                for replaced in {existing["token"], last_auth_token} - {None, token_hash}:
                     await conn.execute(
-                        "UPDATE users SET is_admin = TRUE, token = $1 WHERE id = 1",
-                        _hash_token(admin_token),
+                        "INSERT INTO retired_admin_tokens (token_hash) VALUES ($1) ON CONFLICT DO NOTHING", replaced
                     )
-                    return admin_token
-                # AUTH_TOKEN unset: preserve the previously stored token (and
-                # any /users/{id}/regenerate_token rotation) instead of
-                # silently invalidating every admin client on each restart.
-                await conn.execute("UPDATE users SET is_admin = TRUE WHERE id = 1")
-                return ""
+                await conn.execute(_SET_LAST_AUTH_TOKEN_SQL, token_hash)
+                await conn.execute(
+                    "UPDATE users SET is_admin = TRUE, token = $1 WHERE id = 1",
+                    token_hash,
+                )
+                return admin_token
 
     async def ensure_seed_users(
         self,

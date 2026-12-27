@@ -1,14 +1,20 @@
-"""Worker-side metric instances, instantiated from the shared specs.
+"""The ingestion metrics, recorded wherever indexing runs.
 
-The counterpart to :mod:`core.observability.monitoring`. That module serves the
-API process through ``prometheus_client`` and ``/metrics``; this one serves
-everything produced inside a Ray actor, where a ``prometheus_client`` counter
-would be incremented into a registry nothing ever scrapes.
+Under Ray, indexing runs in actors, where a ``prometheus_client`` counter would
+be incremented into a registry nothing ever scrapes. Without Ray (the queue
+worker, ``INDEXING_BACKEND=queue``) there is no actor and no Ray metrics agent,
+and only ``prometheus_client`` reaches a scrape. So each metric here picks its
+backend on its first write, by the rule every metric recorded on both sides of
+Ray follows (``_dual_backend``): Ray's in an actor, ``prometheus_client`` in any
+other process, whose ``/metrics`` serves it.
 
-Both instantiate from :mod:`core.observability.metric_specs`, so the two
-backends cannot drift in name, label set or bucket layout.
+Every metric is built from :mod:`core.observability.metric_specs`, so the two
+backends cannot drift in name, label set or bucket layout, and the dashboards
+and alert rules read either.
 
-**How these reach Prometheus.** Ray's per-node metrics agent collects from every
+**How these reach Prometheus.** Outside Ray, through the ``/metrics`` of the
+process that records them: the API's, or the queue worker's own
+(``di.indexing_worker --metrics-port``). Under Ray, Ray's per-node metrics agent collects from every
 local actor and exposes them on the node's ``MetricsExportPort``
 (``--metrics-export-port=8090``, see ``infra/charts/openrag-stack/templates/raycluster.yaml``),
 scraped by the chart's ``PodMonitor``. Ray prefixes every name with ``ray_``, and
@@ -38,21 +44,21 @@ would mask the pipeline's real exception. Failures are warned once per metric,
 so a broken one is visible without flooding a log that these run against on
 every document.
 
-**A caveat on silence.** ``ray.util.metrics`` records happily when Ray is not
-initialised — it is a no-op, not an error. That keeps imports safe in unit tests
-and in the API process, but it also means "no series in Prometheus" and "this
-code never ran under Ray" look identical from the outside. The unit tests
-therefore assert that each call site is reached, which is the only failure mode
-that can be caught without a live Ray cluster.
+**A caveat on silence.** A metric recorded in a process nobody scrapes is
+lost without an error, so "no series in Prometheus" and "this code never ran"
+look identical from the outside. The unit tests therefore assert that each call
+site is reached.
 """
 
 from __future__ import annotations
 
 import math
+import threading
 import time
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Literal
 
-from core.observability._ray_counters import start_counter_at_zero
+from core.observability._dual_backend import Instrument, PrometheusInstrument, RayInstrument, use_ray_backend
 from core.observability._reporting import report_once
 from core.observability.metric_specs import (
     INGEST_CLOCK_SKEW_TOTAL,
@@ -71,23 +77,94 @@ from core.observability.metric_specs import (
     INGEST_STATUS_VALUES,
     MetricSpec,
 )
-from ray.util.metrics import Counter, Gauge, Histogram
+
+if TYPE_CHECKING:
+    from prometheus_client import CollectorRegistry
+
+_Kind = Literal["counter", "histogram", "gauge"]
 
 
-def _counter(spec: MetricSpec) -> Counter:
-    return Counter(spec.name, description=spec.description, tag_keys=spec.labels)
+def _build(spec: MetricSpec, kind: _Kind, *, registry: CollectorRegistry | None = None) -> Instrument:
+    """``spec``'s instrument, on the backend this process is scraped through.
+
+    ``registry`` is for tests; a process records into the default one, which
+    ``/metrics`` serves.
+    """
+    if use_ray_backend():
+        from ray.util import metrics
+
+        if kind == "counter":
+            return RayInstrument(metrics.Counter(spec.name, description=spec.description, tag_keys=spec.labels))
+        if kind == "histogram":
+            return RayInstrument(
+                metrics.Histogram(
+                    spec.name, description=spec.description, boundaries=list(spec.buckets or ()), tag_keys=spec.labels
+                )
+            )
+        return RayInstrument(metrics.Gauge(spec.name, description=spec.description, tag_keys=spec.labels))
+
+    import prometheus_client
+
+    labels = list(spec.labels)
+    target = registry if registry is not None else prometheus_client.REGISTRY
+    if kind == "counter":
+        return PrometheusInstrument(prometheus_client.Counter(spec.name, spec.description, labels, registry=target))
+    if kind == "histogram":
+        return PrometheusInstrument(
+            prometheus_client.Histogram(
+                spec.name, spec.description, labels, buckets=spec.buckets or (), registry=target
+            )
+        )
+    return PrometheusInstrument(prometheus_client.Gauge(spec.name, spec.description, labels, registry=target))
 
 
-def _histogram(spec: MetricSpec) -> Histogram:
-    return Histogram(spec.name, description=spec.description, boundaries=list(spec.buckets), tag_keys=spec.labels)
+class _Metric:
+    """One spec's instrument, built on its first write rather than at import.
+
+    Importing this module must not pick a backend: it is imported in the API
+    process, in Ray actors and in the queue worker, and only a write knows which
+    process it runs in. Built once, under a lock: a ``prometheus_client``
+    metric registered twice raises.
+    """
+
+    def __init__(self, spec: MetricSpec, kind: _Kind) -> None:
+        self._spec = spec
+        self._kind = kind
+        self._instrument: Instrument | None = None
+        self._lock = threading.Lock()
+
+    def _get(self) -> Instrument:
+        if self._instrument is None:
+            with self._lock:
+                if self._instrument is None:
+                    self._instrument = _build(self._spec, self._kind)
+        return self._instrument
+
+    def inc(self, value: float = 1, tags: dict[str, str] | None = None) -> None:
+        self._get().inc(value, tags or {})
+
+    def observe(self, value: float, tags: dict[str, str] | None = None) -> None:
+        self._get().observe(value, tags or {})
+
+    def set(self, value: float, tags: dict[str, str] | None = None) -> None:
+        self._get().set(value, tags or {})
+
+    def start_at_zero(self, tags: dict[str, str] | None = None) -> None:
+        self._get().start_at_zero(tags or {})
 
 
-def _gauge(spec: MetricSpec) -> Gauge:
-    return Gauge(spec.name, description=spec.description, tag_keys=spec.labels)
+def _counter(spec: MetricSpec) -> _Metric:
+    return _Metric(spec, "counter")
 
 
-# Module-level singletons. Ray metrics are cheap to construct and safe to build
-# without ``ray.init()``, so this needs no lazy-initialisation machinery.
+def _histogram(spec: MetricSpec) -> _Metric:
+    return _Metric(spec, "histogram")
+
+
+def _gauge(spec: MetricSpec) -> _Metric:
+    return _Metric(spec, "gauge")
+
+
 _DOCUMENTS_TOTAL = _counter(INGEST_DOCUMENTS_TOTAL)
 _STAGE_DURATION = _histogram(INGEST_STAGE_DURATION_SECONDS)
 _QUEUE_WAIT = _histogram(INGEST_QUEUE_WAIT_SECONDS)
@@ -104,26 +181,27 @@ _STAGE_HISTORY_INCOMPLETE = _gauge(INGEST_STAGE_HISTORY_INCOMPLETE)
 def initialize_ingest_counters() -> None:
     """Start the ingest counters at 0 in the process that will record them.
 
-    Called when the TaskStateManager starts. Without it each status series
-    first appears at 1, which ``increase()`` does not count: the first failure
-    after every restart was missing from the failure ratio
+    Called when the TaskStateManager starts, and when a queue worker or an API
+    process on the queue backend does. Without it each status series first
+    appears at 1, which ``increase()`` does not count: the first failure after
+    every restart was missing from the failure ratio
     ``OpenRagIngestFailureRate`` reads.
     """
     try:
         for status in INGEST_STATUS_VALUES:
-            start_counter_at_zero(_DOCUMENTS_TOTAL, {"status": status})
-        start_counter_at_zero(_CLOCK_SKEW_TOTAL)
+            _DOCUMENTS_TOTAL.start_at_zero({"status": status})
+        _CLOCK_SKEW_TOTAL.start_at_zero()
     except Exception as exc:  # noqa: BLE001 - metrics must never stop the actor starting
         report_once(INGEST_DOCUMENTS_TOTAL.name, exc)
 
 
 def initialize_stage_writer_counters() -> None:
-    """Expose zero-valued stage-writer counters in each indexer actor process."""
+    """Expose zero-valued stage-writer counters in each process that writes stage history."""
     try:
         for reason in INGEST_STAGE_EVENT_DROP_REASONS:
-            start_counter_at_zero(_STAGE_EVENT_DROPPED_TOTAL, {"reason": reason})
+            _STAGE_EVENT_DROPPED_TOTAL.start_at_zero({"reason": reason})
         for result in INGEST_STAGE_EVENT_WRITE_RESULTS:
-            start_counter_at_zero(_STAGE_EVENT_WRITE_TOTAL, {"result": result})
+            _STAGE_EVENT_WRITE_TOTAL.start_at_zero({"result": result})
     except Exception as exc:  # noqa: BLE001 - metrics must never stop an actor starting
         report_once(INGEST_STAGE_EVENT_DROPPED_TOTAL.name, exc)
 

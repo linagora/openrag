@@ -153,10 +153,10 @@ class _GateCheckingLLM(FakeLLM):
 
 
 @pytest.mark.asyncio
-async def test_topic_tagger_holds_llm_semaphore_around_chat():
+async def test_topic_tagger_holds_an_llm_permit_around_chat():
     gate = _TrackingGate()
     llm = _GateCheckingLLM('["Budget"]', gate)
-    tagger = TopicTagger(llm, "topics", llm_semaphore=gate)
+    tagger = TopicTagger(llm, "topics", llm_permit=lambda: gate)
 
     tags = await tagger.tag([Chunk(text="Budget report")])
 
@@ -171,6 +171,6 @@ async def test_topic_tagger_timeout_does_not_count_the_wait_for_a_permit():
     # A permit that takes longer than the timeout to come must not time the
     # call out: the timeout bounds the LLM call, as in the contextualizer.
     gate = _TrackingGate(wait_seconds=0.05)
-    tagger = TopicTagger(FakeLLM('["Budget"]'), "topics", timeout_seconds=0.01, llm_semaphore=gate)
+    tagger = TopicTagger(FakeLLM('["Budget"]'), "topics", timeout_seconds=0.01, llm_permit=lambda: gate)
 
     assert await tagger.tag([Chunk(text="Budget report")]) == ["Budget"]

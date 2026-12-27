@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+from core.models.catalog import QUEUE_LANES
 from core.observability import metric_specs as specs
 
 _DOC = Path(__file__).resolve().parents[4] / "docs/content/docs/documentation/metrics_reference.md"
@@ -71,6 +72,7 @@ def test_documented_kind_and_labels_match_the_spec(spec: specs.MetricSpec) -> No
         ("result", specs.INGEST_STAGE_EVENT_WRITE_RESULTS),
         ("stage", specs.STAGE_VALUES),
         ("state", specs.INGEST_TASK_STATE_VALUES),
+        ("lane", QUEUE_LANES),
         ("operation", specs.INFERENCE_OPERATION_VALUES),
         ("outcome", specs.INFERENCE_OUTCOME_VALUES),
         ("kind", specs.TOKEN_KIND_VALUES),

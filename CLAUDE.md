@@ -296,6 +296,7 @@ ROLE_HIERARCHY = {"viewer": 1, "editor": 2, "owner": 3}
 - `require_admin` - User must have `is_admin=True`
 - `require_partition_viewer` / `require_partition_editor` / `require_partition_owner` - Check partition membership role
 - `SUPER_ADMIN_MODE=true` env var allows admin users (`is_admin=True`) to bypass partition checks; regular users remain restricted to their partition memberships
+- `require_partition_member_manager` - the partition's owner, or any admin even without `SUPER_ADMIN_MODE` (policy: `AuthService.authorize("partition:manage_members")`); guards the five member routes
 
 **User API Endpoints** (`/users/`):
 | Endpoint | Method | Auth | Description |
@@ -310,10 +311,10 @@ ROLE_HIERARCHY = {"viewer": 1, "editor": 2, "owner": 3}
 **Partition Membership Endpoints** (`/partition/{partition}/users`):
 | Endpoint | Method | Auth | Description |
 |----------|--------|------|-------------|
-| `/partition/{partition}/users` | GET | Owner | List partition members |
-| `/partition/{partition}/users` | POST | Owner | Add user with role |
-| `/partition/{partition}/users/{user_id}` | DELETE | Owner | Remove user |
-| `/partition/{partition}/users/{user_id}` | PATCH | Owner | Update user role |
+| `/partition/{partition}/users` | GET | Owner/Admin | List partition members |
+| `/partition/{partition}/users` | POST | Owner/Admin | Add user with role |
+| `/partition/{partition}/users/{user_id}` | DELETE | Owner/Admin | Remove user |
+| `/partition/{partition}/users/{user_id}` | PATCH | Owner/Admin | Update user role |
 
 **Core Implementation** (`PartitionFileManager` in `openrag/services/persistence/partition_repo.py`):
 ```python
@@ -330,7 +331,7 @@ await vectordb.list_partition_members.remote(partition)
 
 **Token Format**: `"or-" + secrets.token_hex(16)` (34-char string, shown only once on creation/regeneration)
 
-**Bootstrap**: On startup, ensures admin user (id=1) exists using `AUTH_TOKEN` env var or generates a random token.
+**Bootstrap**: On startup, ensures admin user (id=1) exists using `AUTH_TOKEN` env var or generates a random token. A new `AUTH_TOKEN` records the token it replaces, and the previous `AUTH_TOKEN` (`last_auth_token`), in `retired_admin_tokens`; a value found there never replaces the stored token (`PgUserRepository.ensure_admin_user`), so a process still holding a rotated-away `AUTH_TOKEN` keeps the new one. It is still used to recreate a missing admin row. A `regenerate_token` call retires nothing.
 
 **Seed users** (#1153): `auth.seed_users` (or the `SEED_USERS` env var, rendered by the chart from `openrag.seedUsers`) declares operator-managed accounts, provisioned by `PgUserRepository.ensure_seed_users` at API startup only, with each token read from the env var the entry names. Seeding only upserts rows it created (`users.managed_by_config`) and listed memberships; it never deletes, and a removed entry just has its token revoked. Full semantics: `docs/content/docs/documentation/user_auth.md`.
 
