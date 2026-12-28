@@ -505,7 +505,7 @@ def test_embedder_factory_backfills_max_model_len_from_settings() -> None:
             "saved-null": ModelEndpointConfig(
                 endpoint="http://embed.example/v1",
                 model_name="embed-model",
-                extra={"implementation": "backfill-probe-embedder", "max_model_len": None},
+                extra={"implementation": "backfill-probe-embedder", "max_model_len": None, "embed_concurrency": None},
             ),
         }
         cfg = SimpleNamespace(
@@ -519,6 +519,7 @@ def test_embedder_factory_backfills_max_model_len_from_settings() -> None:
         assert backfilled.kwargs["embed_concurrency"] == 4
         assert factory("explicit").kwargs["max_model_len"] == 4096  # per-endpoint extra wins
         assert factory("saved-null").kwargs["max_model_len"] is None
+        assert factory("saved-null").kwargs["embed_concurrency"] == 4
     finally:
         embedder_registry._registry.pop("backfill-probe-embedder", None)
 

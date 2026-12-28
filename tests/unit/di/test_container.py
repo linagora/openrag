@@ -985,7 +985,7 @@ class TestPhase14NamedComponentFactories:
         assert embedder.kwargs["max_model_len"] == 4096
         assert embedder.kwargs["embed_concurrency"] == 9
 
-    def test_saved_null_embedder_extras_are_preserved(self):
+    def test_saved_null_max_model_len_is_kept_and_null_concurrency_uses_default(self):
         settings = _settings_with_named_models()
         settings.models.embedder["embed-a"].extra["max_model_len"] = None
         settings.models.embedder["embed-a"].extra["embed_concurrency"] = None
@@ -994,7 +994,37 @@ class TestPhase14NamedComponentFactories:
         embedder = c.embedder_factory("embed-a")
 
         assert embedder.kwargs["max_model_len"] is None
-        assert embedder.kwargs["embed_concurrency"] is None
+        assert embedder.kwargs["embed_concurrency"] == 4
+
+    @pytest.mark.parametrize(
+        ("saved_extra", "expected"),
+        [
+            ({"batch_size": 64}, {"batch_size": 64}),
+            ({"timeout": 60}, {"timeout": 60}),
+            ({"batch_size": None}, {"batch_size": 16}),
+            ({"embed_concurrency": None}, {"embed_concurrency": 4}),
+            ({"max_model_len": None}, {"max_model_len": None}),
+            ({}, {"batch_size": 16, "timeout": 12.5, "max_model_len": 2047, "embed_concurrency": 4}),
+        ],
+    )
+    def test_api_and_indexer_build_an_embedder_with_the_same_kwargs(self, saved_extra, expected):
+        """Search (the container) and indexing (the worker) build alike (#1511).
+
+        The worker used to pass batch_size/timeout explicitly *and* through
+        ``extra``, so an endpoint with either in ``extra`` searched but failed
+        every indexing job with ``got multiple values for keyword argument``.
+        """
+        from services.workers.indexer_pool import _build_embedder_factory
+
+        settings = _settings_with_named_models()
+        settings.models.embedder["embed-a"].extra.update(saved_extra)
+
+        api_embedder = ServiceContainer(settings).embedder_factory("embed-a")
+        worker_embedder = _build_embedder_factory(settings)("embed-a")
+
+        assert api_embedder.kwargs == worker_embedder.kwargs
+        for key, value in expected.items():
+            assert api_embedder.kwargs[key] == value
 
     def test_embedder_extra_batch_size_wins_over_top_level(self):
         """An explicit extra['batch_size'] must override the top-level value.
