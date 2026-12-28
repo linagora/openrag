@@ -51,15 +51,15 @@ class TopicTagger:
         system_prompt: str,
         *,
         timeout_seconds: float | None = None,
-        llm_semaphore: AbstractAsyncContextManager[object] | None = None,
+        llm_permit: Callable[[], AbstractAsyncContextManager[object]] | None = None,
     ) -> None:
         self._llm = llm
         self._system_prompt = system_prompt
         self._timeout = timeout_seconds
-        # Optional cluster-wide LLM gate, as for ChunkContextualizer: the chat
-        # call shares the global LLM concurrency budget. Acquired outside the
+        # Optional LLM gate, as for ChunkContextualizer: a new permit for the
+        # chat call, so it shares the indexing LLM budget. Acquired outside the
         # timeout, so time spent waiting for a permit doesn't count against it.
-        self._semaphore = llm_semaphore or nullcontext()
+        self._permit = llm_permit or nullcontext
 
     async def tag(
         self,
@@ -90,7 +90,7 @@ class TopicTagger:
                 max_tags=max_tags,
                 lang=lang,
             )
-            async with self._semaphore:
+            async with self._permit():
                 operation = self._llm.chat(messages)
                 response = (
                     await asyncio.wait_for(operation, timeout=self._timeout)

@@ -14,7 +14,9 @@ Each queued job holds its file's fence, as enqueue leaves it, and gets it back
 when put back. ``--fences none`` seeds them without: every claim then creates
 the fence first, the path of a replacement whose fence was released, the
 claim's slowest.
-Each run checks that no ``(job, attempt)`` was claimed twice and that no claim
+Each run checks that it claimed jobs (seeded without their partition's id,
+jobs are orphans no claim takes), that no ``(job, attempt)`` was claimed
+twice and that no claim
 raised (a deadlock would). Targets (decided 2026-12-03, D18): one claimer p95
 under 20 ms at 10k and 100k queued; 50 claimers p95 under 250 ms.
 
@@ -113,11 +115,13 @@ async def seed(dsn: str, *, queued: int, partitions: int, running: int, history:
         )
         await conn.execute(
             """
-            INSERT INTO jobs (id, partition, file_id, status, lane, created_at, available_at, updated_at)
-            SELECT 'bench-q-' || g, 'bench-' || (1 + g % $2), 'bench-f-' || g, 'QUEUED', $3,
+            INSERT INTO jobs (id, partition, partition_id, file_id, status, lane, created_at, available_at,
+                              updated_at)
+            SELECT 'bench-q-' || g, p.partition, p.id, 'bench-f-' || g, 'QUEUED', $3,
                    now() - interval '2 hours' + g * interval '1 millisecond',
                    now() - interval '2 hours', now()
               FROM generate_series(1, $1) g
+              JOIN partitions p ON p.partition = 'bench-' || (1 + g % $2)
             """,
             queued,
             partitions,
@@ -125,12 +129,13 @@ async def seed(dsn: str, *, queued: int, partitions: int, running: int, history:
         )
         await conn.execute(
             """
-            INSERT INTO jobs (id, partition, file_id, status, lane, lease_owner, lease_expires_at,
+            INSERT INTO jobs (id, partition, partition_id, file_id, status, lane, lease_owner, lease_expires_at,
                               heartbeat_at, claimed_at, attempt, created_at, updated_at, started_at)
-            SELECT 'bench-r-' || g, 'bench-' || (1 + g % $2), 'bench-rf-' || g, 'SERIALIZING', $3,
+            SELECT 'bench-r-' || g, p.partition, p.id, 'bench-rf-' || g, 'SERIALIZING', $3,
                    'bench-other-' || (g % 20), now() + interval '1 day', now(),
                    now() - (g % 90) * interval '1 second', 1, now() - interval '3 hours', now(), now()
               FROM generate_series(1, $1) g
+              JOIN partitions p ON p.partition = 'bench-' || (1 + g % $2)
             """,
             running,
             partitions,
@@ -140,11 +145,12 @@ async def seed(dsn: str, *, queued: int, partitions: int, running: int, history:
         # count their turn from their oldest queued job.
         await conn.execute(
             """
-            INSERT INTO jobs (id, partition, file_id, status, lane, claimed_at, attempt, created_at,
+            INSERT INTO jobs (id, partition, partition_id, file_id, status, lane, claimed_at, attempt, created_at,
                               completed_at, updated_at)
-            SELECT 'bench-h-' || g, 'bench-' || (1 + (g * 2) % $2), 'bench-hf-' || g, 'COMPLETED', $3,
+            SELECT 'bench-h-' || g, p.partition, p.id, 'bench-hf-' || g, 'COMPLETED', $3,
                    now() - (g % 3600) * interval '1 second', 1, now() - interval '4 hours', now(), now()
               FROM generate_series(1, $1) g
+              JOIN partitions p ON p.partition = 'bench-' || (1 + (g * 2) % $2)
             """,
             history,
             partitions,
@@ -353,6 +359,7 @@ def run(args: argparse.Namespace) -> dict:
                     "claimers": 1,
                     "think": "none",
                     **_summary(single["timings"]),
+                    "claimed": len(single["claimed"]),
                     "duplicates": len(single["claimed"]) - len(set(single["claimed"])),
                     "errors": single["errors"][:5],
                     "target_ms": SINGLE_TARGET_MS,
@@ -377,8 +384,11 @@ def run(args: argparse.Namespace) -> dict:
                         "target_ms": CONCURRENT_TARGET_MS,
                     }
                 )
+    # A run that claimed nothing timed empty claims: it measures nothing.
     for item in report["runs"]:
-        item["meets_target"] = item["p95_ms"] < item["target_ms"] and not item["duplicates"] and not item["errors"]
+        item["meets_target"] = (
+            item["p95_ms"] < item["target_ms"] and item["claimed"] > 0 and not item["duplicates"] and not item["errors"]
+        )
     return report
 
 

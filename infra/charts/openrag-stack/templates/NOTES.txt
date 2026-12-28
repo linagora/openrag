@@ -60,6 +60,15 @@ Collector-side parsing stages: docs/documentation/loki_logs.md
 Upgrading from a release that mounted /app/logs: the old "{{ include "openrag-stack.fullname" . }}-logs"
 PVC is kept by helm.sh/resource-policy and is no longer used — delete it by hand.
 {{- end }}
+{{- if eq (include "openrag-stack.uploadStoreS3" .) "true" }}
+
+Uploaded files
+--------------
+Kept in the bucket {{ .Values.uploadStore.s3.bucket }} (uploadStore.type s3). Files uploaded
+while the store was fs stay on the data volume until scripts/migrate_uploads_to_s3.py copies
+them: run it before switching (docs/documentation/upgrading.md, "where uploaded files are
+stored").
+{{- end }}
 
 {{- if and .Values.monitoring.bundled (not .Values.ray.enabled) (ne (include "openrag-stack.embeddedRay" .) "true") }}
 

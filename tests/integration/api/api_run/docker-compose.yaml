@@ -75,10 +75,12 @@ services:
       start_period: 30s
 
   openrag:
+    # Named for the queue worker below, which runs the same image.
+    image: openrag-api-tests
     build:
       context: ../../../..
       dockerfile: infra/docker/api.Dockerfile
-    environment:
+    environment: &openrag_env
       - EMBEDDER_MODEL_NAME=mock-embedding-model
       - EMBEDDER_BASE_URL=http://vllm:8000/v1/
       - EMBEDDER_API_KEY=EMPTY
@@ -105,6 +107,10 @@ services:
       - RAY_memory_monitor_refresh_ms=0
       - DEFAULT_FILE_QUOTA=10
       - FILE_FENCES=${FILE_FENCES:-ray}
+      # The api-tests-queue-backend job sets these (#1602), with the queue profile.
+      - INDEXING_BACKEND=${INDEXING_BACKEND:-ray}
+      - INDEXING_SECRETS_KEY=${INDEXING_SECRETS_KEY:-}
+      - AUDIOLOADER=${AUDIOLOADER:-LocalWhisperLoader}
       - AUTH_TOKEN=${AUTH_TOKEN:-test-admin-token}
       - SUPER_ADMIN_MODE=${SUPER_ADMIN_MODE:-true}
       # This stack is disposable and its credentials are published in this file,
@@ -116,6 +122,7 @@ services:
       - "8080:8080"
     volumes:
       - test_data:/app/data
+      - test_venv:/app/.venv
     depends_on:
       mock-vllm:
         condition: service_healthy
@@ -130,5 +137,23 @@ services:
       retries: 20
       start_period: 60s
 
+  # What indexes the uploads with INDEXING_BACKEND=queue.
+  indexing-worker-cpu:
+    image: openrag-api-tests
+    # Built by the service above, on no registry.
+    pull_policy: never
+    command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu"]
+    environment: *openrag_env
+    volumes:
+      - test_data:/app/data
+      # The packages the API has installed by the time it is healthy.
+      - test_venv:/app/.venv
+    depends_on:
+      openrag:
+        condition: service_healthy
+    profiles:
+      - "queue"
+
 volumes:
   test_data:
+  test_venv:

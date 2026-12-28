@@ -285,14 +285,14 @@ async def test_worker_clients_are_labelled_with_their_endpoint_name(monkeypatch:
     the API container's factory. Unlabelled, every embed, caption,
     contextualization and topic-tag call records as ``unconfigured``, and no
     per-provider alert can tell which endpoint failed."""
-    import services.inference.distributed_semaphore as semaphore_module
+    import services.inference.runtime as semaphore_module
     import services.workers.indexer_pool as indexer_pool
     from core.llm import llm_registry
     from services.inference._metrics import resolve_provider
 
     llm_registry.register("e2e-recording-llm")(_RecordingLLM)
     # The contextualizer factory builds a cluster-wide Ray semaphore.
-    monkeypatch.setattr(semaphore_module, "DistributedSemaphore", lambda **_kw: object())
+    monkeypatch.setattr(semaphore_module, "llm_indexing_permits", lambda *_a, **_kw: object)
     try:
         settings = _settings()
         await _hydrate(
@@ -337,6 +337,50 @@ async def test_worker_clients_are_labelled_with_their_endpoint_name(monkeypatch:
     assert resolve_provider(contextualizer._llm, {}) == "admin-llm"
     assert resolve_provider(tagger._llm, {}) == "admin-llm"
     assert resolve_provider(default_embedder, {}) == "default"
+
+
+@pytest.mark.asyncio
+async def test_without_ray_the_enrichers_take_the_limiters_llm_indexing_permits(monkeypatch: pytest.MonkeyPatch):
+    """A queue worker's contextualization and topic-tag calls each take an ``llm_indexing`` permit."""
+    from contextlib import nullcontext
+
+    import services.inference.runtime as inference_runtime
+    import services.workers.indexer_pool as indexer_pool
+    from core.llm import llm_registry
+
+    asked: list[str] = []
+
+    class _RecordingLimiter:
+        def permit(self, name):
+            asked.append(name)
+            return nullcontext()
+
+    monkeypatch.setattr(inference_runtime, "_concurrency_limiter", _RecordingLimiter())
+    llm_registry.register("e2e-recording-llm")(_RecordingLLM)
+    try:
+        settings = _settings()
+        await _hydrate(
+            settings,
+            _FakeEndpointRepo(
+                [
+                    _row(
+                        name="admin-llm",
+                        model_type="llm",
+                        endpoint="http://l/v1",
+                        model_name="l",
+                        implementation="e2e-recording-llm",
+                    ),
+                ]
+            ),
+        )
+        contextualizer = indexer_pool._build_contextualizer_factory(settings)("admin-llm")
+        tagger = indexer_pool._build_topic_tagger_factory(settings)("admin-llm")
+    finally:
+        llm_registry._registry.pop("e2e-recording-llm", None)
+
+    contextualizer._permit()
+    tagger._permit()
+    assert asked == ["llm_indexing", "llm_indexing"]
 
 
 def test_the_caption_vlm_is_labelled_default():

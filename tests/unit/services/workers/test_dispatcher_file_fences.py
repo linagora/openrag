@@ -115,6 +115,7 @@ def _task_state_manager() -> MagicMock:
 
 def _document_repo() -> MagicMock:
     repo = MagicMock()
+    repo.file_revision = AsyncMock(return_value="1")
     repo.claim_content_sha256 = AsyncMock(return_value=None)
     repo.get_recoverable_content_sha256_claim = AsyncMock(return_value=None)
     repo.renew_content_sha256_claim = AsyncMock(return_value=True)
@@ -189,6 +190,60 @@ async def test_without_postgres_fences_the_worker_gets_no_holder() -> None:
     await _upload(_dispatcher(None, pool=pool))
 
     assert "fence_holder_id" not in pool.submit.remote.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_a_replace_reads_the_metadata_it_keeps_under_its_fence() -> None:
+    fences = InMemoryFileFences()
+    repo = _document_repo()
+    held_while_read: list[FileFence | None] = []
+
+    async def read(file_id, partition):
+        held_while_read.append(fences.holder())
+        return {"title": "Annual report"}
+
+    repo.get_file_metadata = AsyncMock(side_effect=read)
+    pool = MagicMock()
+    pool.submit = _remote_mock([object()])
+
+    task_id = await _upload(_dispatcher(fences, document_repo=repo, pool=pool), replace=True)
+
+    [fence] = held_while_read
+    assert (fence.kind, fence.holder_id) == (FileFenceKind.INDEX, task_id)
+    assert pool.submit.remote.call_args.kwargs["metadata"]["title"] == "Annual report"
+
+
+@pytest.mark.asyncio
+async def test_a_replace_refused_by_a_metadata_update_reads_nothing() -> None:
+    fences = InMemoryFileFences()
+    fences.hold(FileFenceKind.METADATA, "update-1")
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(return_value={"title": "Annual report"})
+
+    with pytest.raises(ConflictError):
+        await _upload(_dispatcher(fences, document_repo=repo), replace=True)
+
+    repo.get_file_metadata.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_replace_whose_read_fails_settles_its_task_and_releases_its_claim_and_fence() -> None:
+    fences = InMemoryFileFences()
+    tsm = _task_state_manager()
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(side_effect=OSError("catalog down"))
+    pool = MagicMock()
+    pool.submit = _remote_mock([object()])
+
+    with pytest.raises(OSError):
+        await _upload(_dispatcher(fences, tsm=tsm, document_repo=repo, pool=pool), replace=True, content_sha256="abc")
+
+    # Read once admitted, so the admitted task is settled rather than left queued.
+    tsm.set_queued_details_v2.remote.assert_awaited_once()
+    tsm.set_failed_if_not_cancelled.remote.assert_awaited_once()
+    repo.release_content_sha256_claim.assert_awaited_once()
+    assert fences.holder() is None
+    pool.submit.remote.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1094,6 +1149,41 @@ async def test_a_copy_whose_target_partition_went_is_refused_and_removes_its_chu
 
     assert store.delete_by_filter.await_args.args[0]["file_id"] == FILE_ID
     assert fences.holder() is None
+
+
+@pytest.mark.asyncio
+async def test_a_copy_refused_by_a_row_deleted_before_the_recheck_answers_409_not_a_missing_partition() -> None:
+    # #1625: the insert lost to another row, which went before the recheck.
+    dispatcher, repo, store = _copy_dispatcher(None)
+    partitions = MagicMock()
+    partitions.partition_exists = AsyncMock(return_value=True)
+    dispatcher._partition_repo = partitions
+    repo.add_file_to_partition.return_value = False
+    repo.get_file_metadata.side_effect = lambda file_id, _p: dict(SOURCE_ROW) if file_id == "source" else None
+
+    with pytest.raises(ConflictError) as caught:
+        await _copy(dispatcher)
+
+    assert caught.value.code == "DOCUMENT_ALREADY_EXISTS"
+    partitions.partition_exists.assert_awaited_once_with(PARTITION)
+    # A row implies its partition: the recheck reads the partition alone.
+    assert repo.file_exists_in_partition.await_count == 1
+    assert store.delete_by_filter.await_args.args[0]["file_id"] == FILE_ID
+
+
+@pytest.mark.asyncio
+async def test_a_copy_whose_target_partition_went_still_says_so_with_a_partition_repo() -> None:
+    dispatcher, repo, store = _copy_dispatcher(None)
+    partitions = MagicMock()
+    partitions.partition_exists = AsyncMock(return_value=False)
+    dispatcher._partition_repo = partitions
+    repo.add_file_to_partition.return_value = False
+    repo.get_file_metadata.side_effect = lambda file_id, _p: dict(SOURCE_ROW) if file_id == "source" else None
+
+    with pytest.raises(PartitionNotFoundError):
+        await _copy(dispatcher)
+
+    assert store.delete_by_filter.await_args.args[0]["file_id"] == FILE_ID
 
 
 @pytest.mark.asyncio

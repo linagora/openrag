@@ -25,6 +25,8 @@ async def parse_stage(
 
         processed = await _parse_with_timeout(parser, document, timeout)
         row["processed_document"] = processed
+        if processed.degraded_stages:
+            row.setdefault("degraded_stages", {}).update(processed.degraded_stages)
         row["stage"] = "parsed"
         row.pop("error", None)
         return row

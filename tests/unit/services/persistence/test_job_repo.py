@@ -394,12 +394,13 @@ async def test_count_jobs_returns_counts_by_status():
     )
     repo = _repo(pool)
 
-    counts = await repo.count_jobs()
+    counts = await repo.count_jobs(exclude_ids=("live",))
 
     query, params = pool.calls[0]
     assert "COUNT(*)::int" in query
+    assert "id <> ALL($1::text[])" in query
     assert "GROUP BY status" in query
-    assert params == ()
+    assert params == (["live"],)
     assert counts == {"QUEUED": 2, "COMPLETED": 4}
 
 

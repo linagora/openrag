@@ -47,7 +47,9 @@ _MAX_DISPLAY_NAME = 255
 # Fields a caller may set via update_user. The repository accepts additional
 # fields for internal flows, so this service-level whitelist keeps token,
 # file_count, id, and created_at out of user-update payloads.
-_UPDATABLE_USER_FIELDS = frozenset({"display_name", "external_user_id", "email", "is_admin", "file_quota"})
+_UPDATABLE_USER_FIELDS = frozenset(
+    {"display_name", "external_user_id", "email", "is_admin", "file_quota", "unfinished_jobs_limit"}
+)
 
 
 class UserService:
@@ -126,6 +128,7 @@ class UserService:
             email=fields.get("email"),
             is_admin=fields.get("is_admin", False),
             file_quota=file_quota,
+            unfinished_jobs_limit=body.unfinished_jobs_limit,
         )
         logger.info("Created new user", user_id=user["id"])
         return user
@@ -296,6 +299,7 @@ class UserService:
             "is_admin": user.is_admin,
             "created_at": user.created_at.isoformat() if user.created_at else None,
             "file_quota": user.file_quota,
+            "unfinished_jobs_limit": user.unfinished_jobs_limit,
             "file_count": user.file_count,
         }
 

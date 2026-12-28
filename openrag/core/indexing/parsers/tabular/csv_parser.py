@@ -116,8 +116,18 @@ def _detect_stream_encoding(raw_stream) -> tuple[str, str]:
     return encoding, "replace"
 
 
-def _detect_bytes_encoding(raw: bytes) -> tuple[str, str]:
-    return _detect_stream_encoding(io.BytesIO(raw))
+def _open_decoded_stream(raw_stream) -> io.TextIOWrapper:
+    encoding, errors = _detect_stream_encoding(raw_stream)
+    stream = io.TextIOWrapper(raw_stream, encoding=encoding, errors=errors, newline="")
+    try:
+        # ``utf-8-sig`` consumes only one leading BOM; strip one remaining
+        # leading U+FEFF (matching ``document.text``) before CSV reading.
+        if stream.read(1) != "\ufeff":
+            stream.seek(0)
+    except Exception:
+        stream.close()
+        raise
+    return stream
 
 
 _normalize_headers = normalize_headers
@@ -145,8 +155,7 @@ class CsvParser(TabularBatchParser):
         if document.source_path is not None:
             raw_stream = Path(document.source_path).open("rb")
             try:
-                encoding, errors = _detect_stream_encoding(raw_stream)
-                return io.TextIOWrapper(raw_stream, encoding=encoding, errors=errors, newline="")
+                return _open_decoded_stream(raw_stream)
             except Exception:
                 raw_stream.close()
                 raise
@@ -156,14 +165,14 @@ class CsvParser(TabularBatchParser):
                 newline="",
             )
         raw = document.raw_bytes or b""
-        encoding, errors = _detect_bytes_encoding(raw)
-        return io.StringIO(raw.decode(encoding, errors=errors).removeprefix("\ufeff"), newline="")
+        return _open_decoded_stream(io.BytesIO(raw))
 
     def _delimiter_for(self, stream) -> str:
         if self.delimiter is not None:
             return self.delimiter
+        start_pos = stream.tell()
         sample = stream.read(_DIALECT_SAMPLE_SIZE)
-        stream.seek(0)
+        stream.seek(start_pos)
         try:
             return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
         except csv.Error:

@@ -58,6 +58,7 @@ def test_claim_benchmark_meets_its_targets():
 
     for run in report["runs"]:
         print(json.dumps(run))
+    assert all(run["claimed"] for run in report["runs"]), "a run claimed nothing"
     assert all(not run["duplicates"] for run in report["runs"]), "a job was claimed twice"
     assert all(not run["errors"] for run in report["runs"]), [run["errors"] for run in report["runs"]]
     failing = [run for run in report["runs"] if not run["meets_target"]]

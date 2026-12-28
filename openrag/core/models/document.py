@@ -402,3 +402,7 @@ class ProcessedDocument(BaseModel):
     images: list[ImageBlock] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     page_count: int = 0
+    #: Enrichment stages the parser already degraded, with the reason, such as
+    #: ``{"caption": "..."}`` for images it dropped uncaptioned. ``parse_stage``
+    #: records them on the row like the stage's own degradation.
+    degraded_stages: dict[str, str] = Field(default_factory=dict)

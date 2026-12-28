@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,12 +28,14 @@ from loguru import logger
 from ray.exceptions import ActorUnavailableError
 from services.storage.fs_object_store import FsObjectStore
 from services.workers.indexer_actor import IndexerWorker, _load_document, delete_uploaded_file
+from services.workers.jobs_task_state import JobsTaskState
 from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY,
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
     build_indexing_pipeline,
 )
 from services.workers.ray_task_state import RayTaskState
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -168,15 +171,31 @@ def _make_pipeline(processed: ProcessedDocument, chunks: list[Chunk]) -> Any:
 
 
 class FakeDocumentRepo:
+    @staticmethod
+    def _check_token(kwargs):
+        if kwargs.get("queue_attempt") is not None or kwargs.get("queue_owner") is not None:
+            assert kwargs["queue_attempt"] > 0 and kwargs["queue_owner"] and kwargs["fence_holder_id"]
+
     def __init__(self) -> None:
         self.add_calls: list[dict[str, Any]] = []
         self.update_calls: list[dict[str, Any]] = []
+        #: ``indexed_at`` by ``(partition, file_id)``, for recovery after a failed write.
+        self.recorded: dict[tuple[str, str], Any] = {}
+
+    async def catalog_write_landed(self, partition, file_id, holder_id, indexed_at):
+        # The Postgres contract: without a holder or a stamp the read can't prove
+        # the write, so it answers None ("cleanup cannot be proven safe").
+        if holder_id is None or indexed_at is None:
+            return None
+        return (partition, file_id) in self.recorded and self.recorded[partition, file_id] == indexed_at
 
     async def add_file_to_partition(self, **kwargs: Any) -> bool:
+        self._check_token(kwargs)
         self.add_calls.append(kwargs)
         return True
 
     async def update_file_in_partition(self, **kwargs: Any) -> bool:
+        self._check_token(kwargs)
         self.update_calls.append(kwargs)
         return True
 
@@ -1245,7 +1264,8 @@ async def test_clean_reindex_clears_catalog_degradation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outcome", ["success", "committed", "unknown", "rollback"])
+async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_path: Path, outcome) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
 
@@ -1254,6 +1274,7 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
             row["stored_count"] = 1
             row["stage"] = "stored"
             row[REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY] = "default"
+            row["indexed_at"] = datetime.now().astimezone()
             row[REPLACE_OLD_CHUNK_IDS_ROW_KEY] = ["old-1", "old-2"]
             return row
 
@@ -1266,17 +1287,34 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
         vector_store=vector_store,
     )
 
-    await worker.process_file(
+    if outcome != "success":
+        repo.update_file_in_partition = AsyncMock(side_effect=ConnectionResetError("lost"))
+        repo.catalog_write_landed = AsyncMock(
+            return_value={"committed": True, "unknown": None, "rollback": False}[outcome]
+        )
+    run = worker.process_file(
         task_id="t-replace",
         path=str(path),
         metadata={"file_id": "f1"},
         partition="p",
         replace=True,
+        fence_holder_id="t-replace",
     )
 
-    assert len(repo.update_calls) == 1
-    assert vector_store.deleted_ids == [(["old-1", "old-2"], "default")]
-    assert vector_store.deleted_filters == []
+    if outcome in ("success", "committed"):
+        await run
+    else:
+        with pytest.raises(ConnectionResetError, match="lost"):
+            await run
+    if outcome == "success":
+        assert len(repo.update_calls) == 1
+    else:
+        repo.catalog_write_landed.assert_awaited_once_with(
+            "p", "f1", "t-replace", repo.update_file_in_partition.await_args.kwargs["indexed_at"]
+        )
+    expected = [(["old-1", "old-2"], "default")] if outcome in ("success", "committed") else []
+    assert vector_store.deleted_ids == expected
+    assert bool(vector_store.deleted_filters) is (outcome == "rollback")
 
 
 @pytest.mark.asyncio
@@ -1370,6 +1408,67 @@ async def test_process_file_success_sends_callback_with_status_and_metadata(
     callback_mock.assert_awaited_once_with(
         "https://cozy.example.com/callback", "p", "f1", "success", metadata, callback_token=None
     )
+
+
+@pytest.mark.asyncio
+async def test_a_replace_stores_the_metadata_indexed_and_echoes_the_callers_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+    processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
+    chunks = [Chunk(id="c1", text="content", partition="p")]
+    repo = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(_fake_tsm()), document_repo=repo
+    )
+    callback_mock = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
+    sent = {"file_id": "f1", "author": "alice"}
+
+    await worker.process_file(
+        task_id="t-cb-replace",
+        path=str(path),
+        metadata={**sent, "doc_rev": "3-abc"},
+        partition="p",
+        replace=True,
+        callback_url="https://cozy.example.com/callback",
+        callback_metadata=sent,
+    )
+
+    assert repo.update_calls[0]["file_metadata"]["doc_rev"] == "3-abc"
+    callback_mock.assert_awaited_once_with(
+        "https://cozy.example.com/callback", "p", "f1", "success", sent, callback_token=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_replace_echoes_the_callers_own_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "empty.txt"
+    path.write_bytes(b"")
+    worker = IndexerWorker(
+        pipeline=_make_pipeline(ProcessedDocument(document_id="d1", text_blocks=[]), []),
+        task_state=RayTaskState(_fake_tsm()),
+        document_repo=FakeDocumentRepo(),
+    )
+    callback_mock = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
+    sent = {"file_id": "f1"}
+
+    with pytest.raises(NoIndexableContentError):
+        await worker.process_file(
+            task_id="t-cb-replace-failed",
+            path=str(path),
+            metadata={**sent, "doc_rev": "3-abc"},
+            partition="p",
+            replace=True,
+            callback_url="https://cozy.example.com/callback",
+            callback_metadata=sent,
+        )
+
+    assert callback_mock.await_args.args[3:] == ("error", sent)
 
 
 @pytest.mark.asyncio
@@ -1825,6 +1924,52 @@ async def test_process_file_drops_vectors_the_catalog_refuses_as_stale(tmp_path:
     class EditedEmbedderRepo:
         async def add_file_to_partition(self, **kwargs: Any) -> bool:
             raise ConflictError("changed", code="EMBEDDER_CHANGED_DURING_INDEXING")
+
+        async def catalog_write_landed(self, *args):
+            return False
+
+    tsm = _fake_tsm()
+    vector_store = FakeVectorStore()
+    worker = IndexerWorker(
+        pipeline=StoredPipeline(),
+        task_state=RayTaskState(tsm),
+        document_repo=EditedEmbedderRepo(),
+        vector_store=vector_store,
+        collection="vdb",
+    )
+
+    with pytest.raises(ConflictError):
+        await worker.process_file(task_id="t-stale", path=str(path), metadata={"file_id": "f1"}, partition="p")
+
+    assert vector_store.deleted_filters == [{"partition": "p", "file_id": "f1", "_openrag_indexing_task_id": "t-stale"}]
+    tsm.set_failed_if_not_cancelled.remote.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_process_file_drops_vectors_the_catalog_refuses_as_stale_without_a_fence_holder(tmp_path: Path) -> None:
+    """The same refusal on the Ray path, where there is no fence holder: the real
+    ``catalog_write_landed`` then answers ``None`` ("cannot prove the write"), which
+    must not turn a definite refusal into an unknown outcome that keeps the chunks
+    (#1614 review)."""
+    from core.utils.exceptions import ConflictError, EmbedderChangedDuringIndexingError
+
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+
+    class StoredPipeline:
+        async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+            row["stored_count"] = 1
+            row["stage"] = "stored"
+            row["embedder_fingerprint"] = {"model_name": "jina-v3"}
+            return row
+
+    class EditedEmbedderRepo:
+        async def add_file_to_partition(self, **kwargs: Any) -> bool:
+            raise EmbedderChangedDuringIndexingError("changed")
+
+        async def catalog_write_landed(self, partition, file_id, holder_id, indexed_at):
+            # The Postgres contract: no holder means "cleanup cannot be proven safe".
+            return None if holder_id is None else False
 
     tsm = _fake_tsm()
     vector_store = FakeVectorStore()
@@ -2478,23 +2623,6 @@ async def test_keep_file_fence_alive_is_a_no_op_without_a_fence() -> None:
     fences.renew.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("holder", "expected"), [("t", True), ("delete-1", False), (None, False)])
-async def test_holds_file_fence_compares_the_current_holder(holder, expected) -> None:
-    current = None if holder is None else SimpleNamespace(holder_id=holder)
-    fences = SimpleNamespace(get=AsyncMock(return_value=current))
-    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()), file_fence_repo=fences)
-
-    assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id="t") is expected
-
-
-@pytest.mark.asyncio
-async def test_holds_file_fence_without_fences_is_always_true() -> None:
-    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()))
-
-    assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id=None) is True
-
-
 # --- the original a replace leaves behind --------------------------------------------
 
 
@@ -2803,3 +2931,742 @@ async def test_a_rejected_completion_fails_the_run(upload_file, sent_callbacks) 
 
     assert [call[0] for call in state.calls] == ["start", "complete", "fail"]
     assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]
+
+
+# ---------------------------------------------------------------------------
+# A queue attempt: JobsTaskState and the attempt's fencing token
+# ---------------------------------------------------------------------------
+
+QUEUE_OWNER = "host-1-abc"
+
+
+class _QueueJobs:
+    def __init__(self, *, cancel_requested: bool = False, settled: str = "settled", failed: str = "failed") -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.vector_writes: list[dict[str, Any]] = []
+        self._cancel_requested = cancel_requested
+        self._settled = settled
+        self._failed = failed
+
+    @asynccontextmanager
+    async def vector_write_guard(self, **kwargs: Any):
+        self.vector_writes.append(kwargs)
+        yield
+
+    async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
+        self.calls.append(("heartbeat_jobs", kwargs))
+        return {job_id: self._cancel_requested for job_id, _ in kwargs["claims"]}
+
+    async def settle_job(self, **kwargs: Any) -> str:
+        self.calls.append(("settle_job", kwargs))
+        return self._settled
+
+    async def fail_job(self, **kwargs: Any) -> str:
+        self.calls.append(("fail_job", kwargs))
+        return self._failed
+
+
+class _Callbacks:
+    def __init__(self) -> None:
+        self.statuses: list[str] = []
+
+    async def __call__(self, url, partition, file_id, status, *args, **kwargs) -> None:
+        self.statuses.append(status)
+
+
+@pytest.fixture
+def callbacks(monkeypatch: pytest.MonkeyPatch) -> _Callbacks:
+    sent = _Callbacks()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", sent)
+    return sent
+
+
+def _queue_file(tmp_path: Path) -> str:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+    return str(path)
+
+
+async def _run_queue_attempt(worker: IndexerWorker, tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
+    return await worker.process_file(
+        task_id="job-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        callback_url="https://client.example/cb",
+        attempt=2,
+        fence_holder_id="job-1",
+        lease_owner=QUEUE_OWNER,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its_token(tmp_path, callbacks) -> None:
+    jobs = _QueueJobs()
+    docs = FakeDocumentRepo()
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=JobsTaskState(jobs, lease_seconds=90), document_repo=docs)
+
+    result = await _run_queue_attempt(worker, tmp_path)
+
+    assert result["stored_count"] == 1
+    [(chunks, _, _)] = pipeline.vector_store.calls
+    assert chunks[0].metadata[INDEXING_TASK_ID_METADATA_KEY] == "job-1"
+    assert chunks[0].metadata[INDEXING_ATTEMPT_METADATA_KEY] == 2
+    [commit] = docs.add_calls
+    assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
+    [write] = jobs.vector_writes
+    assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
+    assert commit["quota_reservation_id"] == "job-1"
+    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
+    assert jobs.calls[1][1] == {
+        "job_id": "job-1",
+        "attempt": 2,
+        "owner": QUEUE_OWNER,
+        "status": DocumentStatus.COMPLETED,
+        "degraded_stages": [],
+    }
+    assert callbacks.statuses == ["success"]
+
+
+class _TaggingPipeline:
+    async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+        row["topic_tags"] = ["finance", "risk"]
+        row["stored_count"] = 1
+        row["stage"] = "stored"
+        return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True], ids=["new-file", "replace"])
+async def test_a_queue_attempt_commits_its_topic_tags_with_the_file(tmp_path, callbacks, replace) -> None:
+    """#1635: in the catalog write, and never again after it."""
+    tags = FakeTopicTagRepo()
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_TaggingPipeline(),
+        task_state=JobsTaskState(_QueueJobs(), lease_seconds=90),
+        document_repo=docs,
+        topic_tag_repo=tags,
+    )
+
+    await _run_queue_attempt(worker, tmp_path, replace=replace)
+
+    [commit] = docs.update_calls if replace else docs.add_calls
+    assert commit["queue_topic_tags"] == ["finance", "risk"]
+    assert (tags.deleted, tags.inserted) == ([], [])
+    assert callbacks.statuses == ["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("indexation_config", "committed"),
+    [({"enable_topic_tagging": False}, []), ({}, []), ({"enable_topic_tagging": True}, None), (None, None)],
+    ids=["disabled", "key-absent", "enabled-but-none-made", "no-config"],
+)
+async def test_an_untagged_queue_attempt_clears_or_leaves_the_files_tags(
+    tmp_path, callbacks, indexation_config, committed
+) -> None:
+    """Tagging off clears an earlier version's tags; a run that made none leaves them, as on Ray."""
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(_QueueJobs(), lease_seconds=90), document_repo=docs
+    )
+
+    await _run_queue_attempt(worker, tmp_path, indexation_config=indexation_config)
+
+    [commit] = docs.add_calls
+    assert commit.get("queue_topic_tags") == committed
+
+
+@pytest.mark.asyncio
+async def test_a_replace_commits_under_the_token_too(tmp_path, callbacks) -> None:
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(_QueueJobs(), lease_seconds=90), document_repo=docs
+    )
+
+    await _run_queue_attempt(worker, tmp_path, replace=True)
+
+    [commit] = docs.update_calls
+    assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cancelled_before_its_start_runs_nothing_and_calls_nothing_back(tmp_path, callbacks) -> None:
+    jobs = _QueueJobs(cancel_requested=True)
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(jobs, lease_seconds=90), document_repo=docs
+    )
+
+    with pytest.raises(RuntimeError, match="cancelled before indexing started"):
+        await _run_queue_attempt(worker, tmp_path)
+
+    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
+    assert jobs.calls[1][1]["status"] == DocumentStatus.CANCELLED
+    assert docs.add_calls == []
+    assert callbacks.statuses == []
+
+
+@pytest.mark.asyncio
+async def test_a_stale_attempts_completion_calls_nothing_back(tmp_path, callbacks) -> None:
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=JobsTaskState(_QueueJobs(settled="stale"), lease_seconds=90),
+        document_repo=FakeDocumentRepo(),
+    )
+
+    await _run_queue_attempt(worker, tmp_path)
+
+    assert callbacks.statuses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcome", "statuses"), [("failed", ["error"]), ("requeued", []), ("stale", [])])
+async def test_a_failed_attempt_removes_only_its_own_chunks(tmp_path, callbacks, outcome, statuses) -> None:
+    jobs = _QueueJobs(failed=outcome)
+    vectors = FakeVectorStore()
+    worker = IndexerWorker(
+        pipeline=_StoreFailedPipeline(), task_state=JobsTaskState(jobs, lease_seconds=90), vector_store=vectors
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await _run_queue_attempt(worker, tmp_path)
+
+    assert vectors.deleted_filters == [
+        {
+            "partition": "p",
+            "file_id": "f1",
+            INDEXING_TASK_ID_METADATA_KEY: "job-1",
+            INDEXING_ATTEMPT_METADATA_KEY: 2,
+        }
+    ]
+    [(name, kwargs)] = [call for call in jobs.calls if call[0] == "fail_job"]
+    assert (kwargs["attempt"], kwargs["owner"], kwargs["failure"].kind) == (2, QUEUE_OWNER, "fatal")
+    assert callbacks.statuses == statuses
+
+
+@pytest.mark.asyncio
+async def test_without_an_attempt_the_cleanup_and_commit_are_the_ray_paths(tmp_path, callbacks) -> None:
+    """The Ray path passes no token: its chunks, commit and cleanup carry the task id alone."""
+    vectors = FakeVectorStore()
+    worker = IndexerWorker(pipeline=_StoreFailedPipeline(), task_state=RayTaskState(_fake_tsm()), vector_store=vectors)
+    with pytest.raises(RuntimeError, match="boom"):
+        await worker.process_file(task_id="t1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+    assert vectors.deleted_filters == [{"partition": "p", "file_id": "f1", INDEXING_TASK_ID_METADATA_KEY: "t1"}]
+
+    docs = FakeDocumentRepo()
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+    await worker.process_file(task_id="t2", path=_queue_file(tmp_path), metadata={"file_id": "f2"}, partition="p")
+    [commit] = docs.add_calls
+    assert "queue_attempt" not in commit and "queue_owner" not in commit
+    [(chunks, _, _)] = pipeline.vector_store.calls
+    assert INDEXING_ATTEMPT_METADATA_KEY not in chunks[0].metadata
+
+
+class _Fences:
+    """A file fence repository: records the releases a run makes."""
+
+    def __init__(self) -> None:
+        self.released: list[tuple[str, str, str]] = []
+
+    async def release(self, *, partition: str, file_id: str, holder_id: str) -> bool:
+        self.released.append((partition, file_id, holder_id))
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pipeline", "jobs"),
+    [
+        (_indexing_pipeline, _QueueJobs()),
+        (_indexing_pipeline, _QueueJobs(settled="stale")),
+        (_StoreFailedPipeline, _QueueJobs(failed="failed")),
+        (_StoreFailedPipeline, _QueueJobs(failed="requeued")),
+        (_StoreFailedPipeline, _QueueJobs(failed="stale")),
+    ],
+    ids=["completed", "stale-completion", "failed", "requeued", "stale-failure"],
+)
+async def test_a_queue_attempt_leaves_the_fence_to_its_settle(tmp_path, callbacks, pipeline, jobs) -> None:
+    """Every attempt holds the fence under the job's id: releasing it by that id would free a successor's."""
+    fences = _Fences()
+    worker = IndexerWorker(
+        pipeline=pipeline(),
+        task_state=JobsTaskState(jobs, lease_seconds=90),
+        document_repo=FakeDocumentRepo(),
+        file_fence_repo=fences,
+    )
+
+    try:
+        await _run_queue_attempt(worker, tmp_path)
+    except RuntimeError:
+        pass
+
+    assert fences.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pipeline", [_indexing_pipeline, _StoreFailedPipeline], ids=["completed", "failed"])
+async def test_a_ray_task_still_releases_its_fence_before_reporting(tmp_path, callbacks, pipeline) -> None:
+    fences = _Fences()
+    worker = IndexerWorker(
+        pipeline=pipeline(),
+        task_state=RayTaskState(_fake_tsm()),
+        document_repo=FakeDocumentRepo(),
+        file_fence_repo=fences,
+    )
+
+    try:
+        await worker.process_file(
+            task_id="t1",
+            path=_queue_file(tmp_path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            fence_holder_id="t1",
+        )
+    except RuntimeError:
+        pass
+
+    assert fences.released == [("p", "f1", "t1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("attempt", "recorded"), [(3, 3), (None, 1)], ids=["queue-attempt", "ray-task"])
+async def test_the_stage_events_carry_the_attempt(tmp_path, callbacks, monkeypatch, attempt, recorded) -> None:
+    import services.workers.indexer_actor as indexer_actor
+
+    attempts: list[int] = []
+
+    class _RecordingTracker(indexer_actor.StageTracker):
+        def __init__(self, task_id: str, **kwargs: Any) -> None:
+            super().__init__(task_id, **kwargs)
+            attempts.append(self.attempt)
+
+    monkeypatch.setattr(indexer_actor, "StageTracker", _RecordingTracker)
+    task_state = JobsTaskState(_QueueJobs(), lease_seconds=90) if attempt is not None else RayTaskState(_fake_tsm())
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=task_state)
+
+    await worker.process_file(
+        task_id="job-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        attempt=attempt,
+        fence_holder_id="job-1" if attempt is not None else None,
+        lease_owner=QUEUE_OWNER if attempt is not None else None,
+    )
+
+    assert attempts == [recorded]
+
+
+# The plan's worker test: the port's two adapters behave the same for the pipeline.
+
+
+def _ray_adapter(outcome: str) -> tuple[TaskStatePort, dict[str, Any]]:
+    tsm = _fake_tsm()
+    if outcome == "cancelled-before-start":
+        tsm.set_state.remote.return_value = False
+    return RayTaskState(tsm), {}
+
+
+def _jobs_adapter(outcome: str) -> tuple[TaskStatePort, dict[str, Any]]:
+    jobs = _QueueJobs(cancel_requested=outcome == "cancelled-before-start")
+    return JobsTaskState(jobs, lease_seconds=90), {"attempt": 1, "lease_owner": QUEUE_OWNER, "fence_holder_id": "job-1"}
+
+
+class _CountingPipeline:
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.runs = 0
+
+    async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+        self.runs += 1
+        return await self.inner.run(row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", [_ray_adapter, _jobs_adapter], ids=["ray", "jobs"])
+@pytest.mark.parametrize(
+    ("outcome", "pipeline", "raises", "statuses", "runs"),
+    [
+        ("completed", _indexing_pipeline, None, ["success"], 1),
+        ("failed", _StoreFailedPipeline, "boom", ["error"], 1),
+        ("cancelled-before-start", _indexing_pipeline, "cancelled before indexing started", [], 0),
+    ],
+)
+async def test_both_adapters_run_the_pipeline_the_same_way(
+    tmp_path, callbacks, adapter, outcome, pipeline, raises, statuses, runs
+) -> None:
+    task_state, token = adapter(outcome)
+    counted = _CountingPipeline(pipeline())
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(pipeline=counted, task_state=task_state, document_repo=docs)
+    run = worker.process_file(
+        task_id="job-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        callback_url="https://client.example/cb",
+        **token,
+    )
+
+    if raises is None:
+        assert (await run)["stored_count"] == 1
+    else:
+        with pytest.raises(RuntimeError, match=raises):
+            await run
+
+    assert counted.runs == runs
+    assert len(docs.add_calls) == (1 if outcome == "completed" else 0)
+    assert callbacks.statuses == statuses
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_ends_the_run_through_the_task_state_without_a_callback(tmp_path, callbacks) -> None:
+    """The cancel of a running queue job: the pipeline stops, fail_job ends it CANCELLED, nothing is sent."""
+    jobs = _QueueJobs(failed="cancelled")
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(jobs, lease_seconds=90), document_repo=docs
+    )
+
+    from core.utils.exceptions import IndexingCancelledError
+
+    with pytest.raises(IndexingCancelledError):
+        await _run_queue_attempt(worker, tmp_path, stop_requested=lambda: True)
+
+    [(_, failed)] = [call for call in jobs.calls if call[0] == "fail_job"]
+    assert failed["error_reason"].startswith("IndexingCancelledError")
+    assert docs.add_calls == []
+    assert callbacks.statuses == []
+
+
+@pytest.mark.asyncio
+async def test_the_catalog_write_is_announced_after_every_chunk_is_stored(tmp_path, callbacks) -> None:
+    """A stopped run removes its chunks unless it reached its catalog write (#1614 review): the hook fires once,
+    after the store and before the write, and never for a run stopped before it."""
+    jobs = _QueueJobs()
+    docs = FakeDocumentRepo()
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=JobsTaskState(jobs, lease_seconds=90), document_repo=docs)
+    seen: list[tuple[int, int]] = []
+
+    await _run_queue_attempt(
+        worker,
+        tmp_path,
+        on_catalog_write=lambda started: seen.append((started, len(pipeline.vector_store.calls), len(docs.add_calls))),
+    )
+
+    assert seen == [(True, 1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_run_stopped_before_its_catalog_write_never_announces_it(tmp_path, callbacks) -> None:
+    from core.utils.exceptions import IndexingCancelledError
+
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=JobsTaskState(_QueueJobs(failed="cancelled"), lease_seconds=90),
+        document_repo=FakeDocumentRepo(),
+    )
+    seen: list[bool] = []
+
+    with pytest.raises(IndexingCancelledError):
+        await _run_queue_attempt(worker, tmp_path, stop_requested=lambda: True, on_catalog_write=seen.append)
+
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_catalog_write_takes_its_announcement_back(tmp_path, callbacks) -> None:
+    """A write refused for a lost fence wrote nothing: the run's chunks are not the file's (#1614 review)."""
+    from core.utils.exceptions import FileFenceLostError
+
+    docs = FakeDocumentRepo()
+
+    async def refused(*args, **kwargs):
+        raise FileFenceLostError("f1", "p")
+
+    docs.add_file_to_partition = refused
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=JobsTaskState(_QueueJobs(failed="cancelled"), lease_seconds=90),
+        document_repo=docs,
+    )
+    seen: list[bool] = []
+
+    with pytest.raises(FileFenceLostError):
+        await _run_queue_attempt(worker, tmp_path, on_catalog_write=seen.append)
+
+    assert seen == [True, False]
+
+
+@pytest.mark.parametrize("holder", [None, "", "other-job"])
+async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
+    state = AsyncMock()
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state)
+    with pytest.raises(ValueError, match="fence holder"):
+        await worker.process_file(
+            task_id="job-1",
+            path=_queue_file(tmp_path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            attempt=1,
+            lease_owner=QUEUE_OWNER,
+            fence_holder_id=holder,
+        )
+    state.start.assert_not_awaited()
+    state.fail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "seen"),
+    [
+        ("written", [True]),
+        ("not-written", [True, False]),
+        ("refused", [True, False]),
+        ("not-started", [True, False]),
+        ("embedder-changed", [True, False]),
+        # Failed for another reason (a connection lost on release, after the commit): unknown, not "nothing written".
+        ("failed", [True, None]),
+        ("still-going", [True, None]),
+    ],
+)
+async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outcome(
+    tmp_path, callbacks, monkeypatch, outcome, seen
+) -> None:
+    """Independent review of #1614: a stop that cancelled the write in flight left the announcement standing whatever
+    the write did, so a run that wrote nothing kept its chunks beside the attempt that committed. The write now
+    finishes, for a bounded time, and one that surely wrote nothing takes the announcement back. One whose outcome
+    is unknown (still going, or failed in a way that can follow the commit) says so: removing the chunks could
+    remove the file's."""
+    import services.workers.indexer_actor as indexer_actor
+    from core.utils.exceptions import (
+        CatalogWriteNotStartedError,
+        EmbedderChangedDuringIndexingError,
+        FileFenceLostError,
+    )
+
+    monkeypatch.setattr(indexer_actor, "CATALOG_WRITE_WAIT_SECONDS", 0.2 if outcome != "still-going" else 0.05)
+    docs = FakeDocumentRepo()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def write(**kwargs: Any) -> bool:
+        entered.set()
+        await release.wait()
+        if outcome == "refused":
+            raise FileFenceLostError("f1", "p")
+        if outcome == "embedder-changed":
+            raise EmbedderChangedDuringIndexingError("Embedder changed")
+        if outcome == "not-started":
+            raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.")
+        if outcome == "failed":
+            raise ConnectionResetError("connection lost on release")
+        return outcome == "written"
+
+    docs.add_file_to_partition = write
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=JobsTaskState(_QueueJobs(failed="cancelled"), lease_seconds=90),
+        document_repo=docs,
+    )
+    announced: list[bool] = []
+    run = asyncio.create_task(_run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    run.cancel()
+    if outcome != "still-going":
+        # Released after a real delay within the wait, not in the same loop turn: a wait cut short reports the
+        # write's outcome as unknown.
+        await asyncio.sleep(0.05)
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, timeout=5)
+
+    assert announced == seen
+    if outcome == "still-going":
+        assert len(indexer_actor._outliving_writes) == 1
+        release.set()
+        await asyncio.sleep(0.01)
+        assert not indexer_actor._outliving_writes
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_write_that_never_began_removes_a_queue_attempts_chunks(tmp_path, callbacks) -> None:
+    """CodeRabbit on #1614: a write that couldn't get a connection or begin its transaction wrote nothing, as a
+    refused one didn't, so the attempt removes its chunks now rather than leaving them to a later attempt."""
+    from core.utils.exceptions import CatalogWriteNotStartedError
+
+    docs = FakeDocumentRepo()
+
+    async def never_began(**kwargs: Any) -> bool:
+        raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.")
+
+    docs.add_file_to_partition = never_began
+    pipeline = _indexing_pipeline()
+    announced: list = []
+    worker = IndexerWorker(
+        pipeline=pipeline,
+        task_state=JobsTaskState(_QueueJobs(failed="requeued"), lease_seconds=90),
+        document_repo=docs,
+    )
+
+    with pytest.raises(CatalogWriteNotStartedError):
+        await _run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append)
+
+    assert announced == [True, False]
+    assert pipeline.vector_store.deleted_filters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("landed", "cleaned"),
+    [
+        ("committed", False),  # the row carries this run's stamp: the chunks are the file's
+        ("nothing", True),  # no row: nothing landed
+        ("other-stamp", True),  # a row this write didn't stamp
+        ("unreadable", False),  # can't tell: the chunks stay
+    ],
+)
+async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_row_landed(
+    tmp_path, callbacks, landed, cleaned
+) -> None:
+    """#1638: a Ray task's write can commit and then raise (a connection lost on its release). Its failure path
+    reads the row back under the file's fence before removing anything: a row stamped with this run's ``indexed_at``
+    means the write landed, and removing the chunks would leave an indexed file nothing can find."""
+    from datetime import UTC, datetime
+
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        key = (kwargs["partition"], kwargs["file_id"])
+        if landed == "committed":
+            docs.recorded[key] = kwargs["indexed_at"]
+        elif landed == "other-stamp":
+            docs.recorded[key] = datetime(2020, 1, 1, tzinfo=UTC)
+        raise ConnectionResetError("connection lost on release")
+
+    async def unreadable(*args):
+        raise ConnectionResetError("still down")
+
+    docs.add_file_to_partition = lost
+    if landed == "unreadable":
+        docs.catalog_write_landed = unreadable
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+
+    attach = AsyncMock()
+    run = worker.process_file(
+        task_id="t-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        before_success=attach,
+        # The read-back needs the file's fence, as the Postgres contract requires a holder to prove the write.
+        fence_holder_id="t-1",
+    )
+    if landed == "committed":
+        await run
+        attach.assert_awaited_once()
+    else:
+        with pytest.raises(ConnectionResetError):
+            await run
+        attach.assert_not_awaited()
+
+    assert bool(pipeline.vector_store.deleted_filters) is cleaned
+
+
+@pytest.mark.asyncio
+async def test_a_ray_tasks_unprovable_catalog_read_keeps_its_chunks(tmp_path, callbacks) -> None:
+    """Without a fence holder (or a stamp), the read-back can't prove the write either way: the Postgres contract
+    answers None, and the chunks stay rather than risk removing an indexed file's."""
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        raise ConnectionResetError("connection lost on release")
+
+    docs.add_file_to_partition = lost
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+
+    with pytest.raises(ConnectionResetError):
+        await worker.process_file(task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+
+    assert not pipeline.vector_store.deleted_filters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("queue", "cleaned"), [(True, False), (False, True)], ids=["queue", "ray"])
+async def test_a_catalog_write_that_raises_after_a_possible_commit_keeps_a_queue_attempts_chunks(
+    tmp_path, callbacks, queue, cleaned
+) -> None:
+    """CodeRabbit on #1614: a write can commit and then raise (a connection lost on its release). A queue attempt
+    then keeps its chunks: the next attempt keeps them if the catalog names the job, and removes them otherwise. A
+    Ray task reads the row back: here no row was written, so it removes them (the other cases:
+    test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_row_landed)."""
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        raise ConnectionResetError("connection lost on release")
+
+    docs.add_file_to_partition = lost
+    pipeline = _indexing_pipeline()
+    announced: list = []
+    if queue:
+        worker = IndexerWorker(
+            pipeline=pipeline,
+            task_state=JobsTaskState(_QueueJobs(failed="requeued"), lease_seconds=90),
+            document_repo=docs,
+        )
+        run = _run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append)
+    else:
+        worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+        run = worker.process_file(
+            task_id="t-1",
+            path=_queue_file(tmp_path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            # A Ray task that holds the file's fence: the read-back can prove the write.
+            fence_holder_id="t-1",
+        )
+
+    with pytest.raises(ConnectionResetError):
+        await run
+
+    assert bool(pipeline.vector_store.deleted_filters) is cleaned
+    if queue:
+        assert announced == [True, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queue", "replace", "recorded"),
+    [(True, False, ["ws-1", "ws-2"]), (False, False, None), (True, True, None)],
+    ids=["queue-insert", "ray", "queue-replace"],
+)
+async def test_a_queue_insert_records_the_workspaces_its_attachment_is_for(queue, replace, recorded) -> None:
+    """#1645: the queue's commit records the workspaces its attachment is for, so a later attempt finishes it rather
+    than replays it. The Ray path has no later attempt, and a replace attaches nothing."""
+    from services.workers.indexer_actor import _write_catalog_record
+
+    docs = FakeDocumentRepo()
+    token = {"fence_holder_id": "job-1", "queue_attempt": 1, "queue_owner": "worker-a"} if queue else {}
+
+    assert await _write_catalog_record(
+        doc_repo=docs,
+        metadata={"file_id": "f1"},
+        task_id="job-1",
+        partition="p",
+        user=None,
+        replace=replace,
+        indexation_config=None,
+        workspace_ids=["ws-1", "ws-2"],
+        **token,
+    )
+
+    [call] = docs.update_calls if replace else docs.add_calls
+    assert call.get("queue_workspace_ids") == recorded

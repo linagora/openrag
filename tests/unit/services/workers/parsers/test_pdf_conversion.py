@@ -45,7 +45,7 @@ def _pdf() -> Document:
 
 
 async def test_the_marker_loader_builds_its_pages_from_its_conversion():
-    conversion = _Conversion(result=("[PAGE_SEP]first{1}[PAGE_SEP]second{2}[PAGE_SEP]", {}))
+    conversion = _Conversion(result=("[PAGE_SEP]first{1}[PAGE_SEP]second{2}[PAGE_SEP]", {}, 0))
 
     processed = await marker_workers.MarkerLoader(conversion).parse(_pdf())
 
@@ -56,7 +56,7 @@ async def test_the_marker_loader_builds_its_pages_from_its_conversion():
 
 @pytest.mark.parametrize("extract_images", [True, False])
 async def test_the_marker_loader_hands_its_conversion_the_documents_image_hint(extract_images):
-    conversion = _Conversion(result=("[PAGE_SEP]first{1}[PAGE_SEP]", {}))
+    conversion = _Conversion(result=("[PAGE_SEP]first{1}[PAGE_SEP]", {}, 0))
     document = Document(
         filename="a.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.7", extract_images=extract_images
     )
@@ -83,13 +83,15 @@ async def test_the_docling_loader_converts_through_its_conversion():
     result = [object()]
     conversion = _Conversion(result=result)
 
-    assert await docling_workers.DoclingLoader(conversion)._dispatch("/tmp/doc.pdf") is result
+    assert await docling_workers.DoclingLoader(conversion, memory_limit_mb=0)._dispatch("/tmp/doc.pdf") is result
     assert conversion.paths == ["/tmp/doc.pdf"]
 
 
 def test_the_dispatcher_builds_the_loaders_on_the_ray_pools():
     dispatcher = ParserDispatcher(
-        SimpleNamespace(loader=SimpleNamespace(file_loaders=SimpleNamespace(pdf="MarkerLoader")))
+        SimpleNamespace(
+            loader=SimpleNamespace(file_loaders=SimpleNamespace(pdf="MarkerLoader"), docling_parse_memory_limit_mb=0)
+        )
     )
 
     marker = dispatcher._build_marker()._pool

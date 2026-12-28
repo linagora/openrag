@@ -15,6 +15,7 @@ from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 from services.storage.postgres_store import PostgresStore
 
 from .conftest import _admin_dsn, _connect_admin
+from .query_plans import explain_with_only_indexes
 from .test_users_managed_by_config_migration import _alembic_config
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
@@ -88,6 +89,32 @@ async def test_list_partition_originals(postgres_store):
         assert ordered(await operation.list_partition_originals("a")) == ordered(originals)
 
 
+async def test_list_file_locators_pages_through_every_file(postgres_store):
+    for partition in ("a", "b"):
+        await postgres_store.partition_repo.create_partition(partition)
+    await _add(postgres_store, "f1", "b", "/data/originals/k1.pdf", "originals/k1.pdf")
+    await _add(postgres_store, "f1", "a", "/data/originals/k0.pdf", "originals/k0.pdf")
+    await _add(postgres_store, "f2", "a", "/data/2_notes.md")
+    await _add(postgres_store, "f3", "a", None)
+    repo = postgres_store.document_repo
+
+    pages, after = [], None
+    while page := await repo.list_file_locators(after=after, limit=2):
+        pages.append(page)
+        after = (page[-1]["file_id"], page[-1]["partition"])
+
+    assert pages == [
+        [
+            {"file_id": "f1", "partition": "a", "object_key": "originals/k0.pdf", "source": "/data/originals/k0.pdf"},
+            {"file_id": "f1", "partition": "b", "object_key": "originals/k1.pdf", "source": "/data/originals/k1.pdf"},
+        ],
+        [
+            {"file_id": "f2", "partition": "a", "object_key": None, "source": "/data/2_notes.md"},
+            {"file_id": "f3", "partition": "a", "object_key": None, "source": None},
+        ],
+    ]
+
+
 async def test_count_unsettled_jobs(postgres_store):
     now = datetime.now(UTC)
     jobs = postgres_store.job_repo
@@ -131,17 +158,16 @@ async def test_the_lookup_is_an_index_scan(postgres_store):
 async def test_the_lookup_of_keyless_relative_sources_is_an_index_scan(postgres_store):
     await postgres_store.partition_repo.create_partition("a")
     await _add(postgres_store, "f1", "a", "../data/1713700000000_a1b2_old.pdf")
-    async with postgres_store.document_repo.pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("SET LOCAL enable_seqscan = off")
-            plan = await conn.fetch(
-                "EXPLAIN SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
-                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
-                ["1713700000000_a1b2_old.pdf"],
-            )
-    text = "\n".join(row[0] for row in plan)
-    assert "ix_files_keyless_relative_source" in text and "Seq Scan" not in text
+    plan = await explain_with_only_indexes(
+        postgres_store.document_repo.pool,
+        "files",
+        {"ix_files_keyless_relative_source"},
+        "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+        f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+        "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+        ["1713700000000_a1b2_old.pdf"],
+    )
+    assert "ix_files_keyless_relative_source" in plan and "Seq Scan" not in plan, plan
 
 
 # --- the migration ------------------------------------------------------------------

@@ -84,6 +84,7 @@ async def test_create_user_coerces_empty_external_id_to_none():
         token=None,
         is_admin=False,
         file_quota=None,
+        unfinished_jobs_limit=None,
         file_count=0,
         created_at=__import__("datetime").datetime(2026, 1, 1),
     )
@@ -111,6 +112,7 @@ async def test_create_user_preserves_real_external_id():
         token=None,
         is_admin=False,
         file_quota=None,
+        unfinished_jobs_limit=None,
         file_count=0,
         created_at=__import__("datetime").datetime(2026, 1, 1),
     )
@@ -133,6 +135,7 @@ async def test_create_legacy_user_coerces_empty_external_id_to_none():
         token="hash",
         is_admin=False,
         file_quota=None,
+        unfinished_jobs_limit=None,
         file_count=0,
         created_at=__import__("datetime").datetime(2026, 1, 1),
     )
@@ -162,6 +165,7 @@ async def test_list_users_dict_includes_email():
             email="alice@example.com",
             is_admin=False,
             file_quota=None,
+            unfinished_jobs_limit=None,
             file_count=0,
             created_at=__import__("datetime").datetime(2026, 1, 1),
         )
@@ -187,6 +191,7 @@ async def test_get_users_by_ids_fetches_all_users_in_one_query():
             token=None,
             is_admin=False,
             file_quota=None,
+            unfinished_jobs_limit=None,
             file_count=0,
             created_at=__import__("datetime").datetime(2026, 1, 1),
         ),
@@ -198,6 +203,7 @@ async def test_get_users_by_ids_fetches_all_users_in_one_query():
             token=None,
             is_admin=False,
             file_quota=None,
+            unfinished_jobs_limit=None,
             file_count=0,
             created_at=__import__("datetime").datetime(2026, 1, 2),
         ),

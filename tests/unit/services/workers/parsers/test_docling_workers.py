@@ -32,7 +32,7 @@ from docling_core.types.doc.document import (
 )
 from docling_core.types.doc.labels import DocItemLabel, GroupLabel
 from PIL import Image
-from services.workers.parsers import docling_workers
+from services.workers.parsers import docling_runtime, docling_workers
 from services.workers.stages import caption as caption_module
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
 
@@ -62,6 +62,78 @@ def test_docling_num_gpus_zero_when_not_requested(monkeypatch):
     monkeypatch.setattr(docling_workers.ray, "cluster_resources", lambda: {"GPU": 1.0})
 
     assert docling_workers._docling_num_gpus(_config(docling_num_gpus=0)) == 0
+
+
+# --- a conversion stops itself inside the bounds wrapping it -------------------
+
+
+def test_the_converter_is_built_with_the_document_bound():
+    from docling.datamodel.base_models import InputFormat
+    from services.workers.parsers.docling_runtime import build_converter
+
+    converter = build_converter(120.0)
+
+    options = converter.format_to_options[InputFormat.PDF].pipeline_options
+    assert options.document_timeout == 120.0
+
+
+def test_the_worker_converts_under_the_configured_bound(monkeypatch):
+    """Its own ``__init__``, which the other tests skip: the bound reaches both
+    Docling and the check on what Docling returns."""
+    from core.config.indexation import LoaderConfig
+
+    loader = LoaderConfig(docling_timeout=200, parse_timeout=100, docling_document_timeout_ratio=0.5)
+    monkeypatch.setattr(docling_workers, "load_config", lambda: SimpleNamespace(loader=loader))
+    monkeypatch.setattr(
+        docling_workers, "build_converter", lambda document_timeout=None: SimpleNamespace(bound=document_timeout)
+    )
+
+    worker = docling_workers.DoclingWorker.__ray_metadata__.modified_class()
+
+    assert worker.converter.bound == 50
+    assert worker.document_timeout == 50
+
+
+def _converter_keeping(pages, page_count=10, takes=0.0):
+    """A converter whose result holds the (0-based) ``pages`` of a ``page_count``-page file."""
+
+    def convert(path, page_range):
+        time.sleep(takes)
+        return SimpleNamespace(
+            input=SimpleNamespace(page_count=page_count), pages=[SimpleNamespace(page_no=no) for no in pages]
+        )
+
+    return SimpleNamespace(convert=convert)
+
+
+@pytest.mark.parametrize("pages", [range(4), []])
+def test_a_conversion_stopped_before_its_last_page_fails(pages):
+    converter = _converter_keeping(pages, takes=0.05)
+
+    with pytest.raises(docling_workers.DoclingDocumentTimeout, match=rf"big\.pdf.*\({len(pages)} pages done\)"):
+        docling_runtime.convert_within_bound(converter, "/tmp/x/copy", (1, 10), 0.01, "big.pdf")
+
+
+def test_a_missing_last_page_inside_the_bound_is_not_a_timeout():
+    """A page Docling could not read is dropped from its result too."""
+    converter = _converter_keeping(range(9))
+
+    result = docling_runtime.convert_within_bound(converter, "/tmp/x/a.pdf", (1, 10), 60.0, "a.pdf")
+
+    assert len(result.pages) == 9
+
+
+@pytest.mark.parametrize(
+    ("pages", "page_range"),
+    [(range(10), (1, 2000)), (range(3), (1, 3)), ([0, 1, 9], (1, 10))],
+    ids=["range past the end", "capped range", "an unreadable page in the middle"],
+)
+def test_a_slow_conversion_that_reached_its_last_page_is_returned(pages, page_range):
+    converter = _converter_keeping(pages, takes=0.05)
+
+    result = docling_runtime.convert_within_bound(converter, "/tmp/x/a.pdf", page_range, 0.01, "a.pdf")
+
+    assert [page.page_no for page in result.pages] == list(pages)
 
 
 # --- #722: the detached pool supervisor must survive its own crashes ----------

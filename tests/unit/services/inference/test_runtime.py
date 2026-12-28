@@ -212,3 +212,117 @@ async def test_detect_language_off_loop_runs_on_the_dedicated_thread(monkeypatch
     lang = await runtime.detect_language_off_loop("hello")
 
     assert lang.startswith("lang-detect")
+
+
+# --- Inference permits: the Ray actors, or the process's limiter ------------
+
+
+def _limiter_settings(
+    *,
+    llm: int = 10,
+    vlm: int = 10,
+    llm_indexing: int | None = None,
+    embed: int | None = None,
+    stt: int = 20,
+    pods: int = 1,
+):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        semaphore=SimpleNamespace(
+            llm_semaphore=llm,
+            vlm_semaphore=vlm,
+            llm_indexing_concurrency=llm_indexing,
+            embedder_global_concurrency=embed,
+            limiter_pods=pods,
+        ),
+        loader=SimpleNamespace(transcriber=SimpleNamespace(max_concurrent_chunks=stt)),
+    )
+
+
+class _RecordingLimiter:
+    """Records the budget each permit is asked of."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def permit(self, name: str):
+        from contextlib import nullcontext
+
+        self.asked.append(name)
+        return nullcontext()
+
+
+def test_without_a_limiter_the_permits_are_the_ray_actors(monkeypatch):
+    from contextlib import nullcontext
+
+    from services.inference.distributed_semaphore import DistributedSemaphore
+
+    monkeypatch.setattr(runtime, "_concurrency_limiter", None)
+
+    assert runtime.concurrency_limiter() is None
+    assert isinstance(runtime.llm_indexing_permits(_limiter_settings())(), DistributedSemaphore)
+    assert isinstance(runtime.get_llm_semaphore(), DistributedSemaphore)
+    assert isinstance(runtime.get_vlm_semaphore(), DistributedSemaphore)
+    # Ray bounds embedding per file only, not across processes.
+    assert isinstance(runtime.embed_indexing_permit(), nullcontext)
+
+
+def test_with_a_limiter_each_use_asks_its_own_budget(monkeypatch):
+    limiter = _RecordingLimiter()
+    monkeypatch.setattr(runtime, "_concurrency_limiter", limiter)
+
+    indexing = runtime.llm_indexing_permits(_limiter_settings())
+    indexing()
+    indexing()
+    runtime.get_llm_semaphore()
+    runtime.get_vlm_semaphore()
+    runtime.embed_indexing_permit()
+
+    # A new permit at each call: the factory never hands out one permit twice.
+    assert limiter.asked == ["llm_indexing", "llm_indexing", "llm_chat", "vlm", "embed_indexing"]
+
+
+def test_the_limiter_is_built_once_per_process(monkeypatch):
+    from services.inference.local_concurrency_limiter import LocalConcurrencyLimiter
+
+    monkeypatch.setattr(runtime, "_concurrency_limiter", None)
+
+    first = runtime.use_concurrency_limiter(_limiter_settings(llm=2))
+    # Permits held on the first could not be given back to a second one.
+    assert runtime.use_concurrency_limiter(_limiter_settings(llm=50)) is first
+    assert isinstance(first, LocalConcurrencyLimiter)
+    assert runtime.concurrency_limiter() is first
+
+
+def test_indexing_never_holds_the_permits_chat_waits_for(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(runtime, "_concurrency_limiter", None)
+    runtime.use_concurrency_limiter(_limiter_settings(llm=1, llm_indexing=2))
+    indexing = runtime.llm_indexing_permits(_limiter_settings())
+
+    async def scenario() -> tuple[int, bool]:
+        running = 0
+        highest = 0
+        release = asyncio.Event()
+
+        async def index_call() -> None:
+            nonlocal running, highest
+            async with indexing():
+                running += 1
+                highest = max(highest, running)
+                await release.wait()
+                running -= 1
+
+        calls = [asyncio.create_task(index_call()) for _ in range(5)]
+        await asyncio.sleep(0.01)
+        # Every indexing permit is held: chat's map-reduce still gets one at once.
+        async with asyncio.timeout(1):
+            async with runtime.get_llm_semaphore():
+                chat_got_one = True
+        release.set()
+        await asyncio.gather(*calls)
+        return highest, chat_got_one
+
+    assert asyncio.run(scenario()) == (2, True)

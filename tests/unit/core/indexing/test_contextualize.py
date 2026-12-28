@@ -51,15 +51,25 @@ class _TrackingGate:
 
 
 @pytest.mark.asyncio
-async def test_contextualizer_holds_llm_semaphore_around_chat():
+async def test_contextualizer_holds_a_new_llm_permit_around_each_chat():
     _TrackingGate.depth = 0
     gate_held: list[bool] = []
-    contextualizer = ChunkContextualizer(_GatingLLM(gate_held), "System prompt", llm_semaphore=_TrackingGate())
+    permits: list[_TrackingGate] = []
 
-    await contextualizer.contextualize([Chunk(id="c1", text="chunk body", partition="p")])
+    def new_permit() -> _TrackingGate:
+        permits.append(_TrackingGate())
+        return permits[-1]
 
-    # The injected gate was entered for the chat call and released afterwards.
-    assert gate_held == [True]
+    contextualizer = ChunkContextualizer(_GatingLLM(gate_held), "System prompt", llm_permit=new_permit)
+
+    await contextualizer.contextualize(
+        [Chunk(id="c1", text="chunk body", partition="p"), Chunk(id="c2", text="more", partition="p")]
+    )
+
+    # A permit of its own for each chat call (a limiter's permit is entered
+    # once), held during the call and released afterwards.
+    assert gate_held == [True, True]
+    assert len(permits) == 2
     assert _TrackingGate.depth == 0
 
 
@@ -185,7 +195,7 @@ async def test_contextualizer_leaves_no_unretrieved_task_exception_when_several_
     # tasks alive past the gc.collect() below.
     failures: list[type[Exception]] = []
     results: list[list[Chunk]] = []
-    contextualizer = ChunkContextualizer(DictLLM(), "System prompt", batch_size=4, llm_semaphore=FailingGate())
+    contextualizer = ChunkContextualizer(DictLLM(), "System prompt", batch_size=4, llm_permit=FailingGate)
 
     async def run():
         results.append(await contextualizer.contextualize(chunks, on_failure=lambda exc: failures.append(type(exc))))

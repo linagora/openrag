@@ -180,6 +180,8 @@ async def test_each_pooled_loader_hands_its_pool_the_key(
     if loader_name == "LocalWhisperLoader":
         loader = getattr(module, loader_name)()
         monkeypatch.setattr(loader, "_pool", lambda: SimpleNamespace(transcribe=SimpleNamespace(remote=transcribe)))
+    elif loader_name == "DoclingLoader":
+        loader = getattr(module, loader_name)(_Conversion(), memory_limit_mb=0)
     else:
         loader = getattr(module, loader_name)(_Conversion())
 
@@ -236,7 +238,7 @@ async def test_the_marker_pool_counts_pages_on_its_own_copy_and_hands_on_the_key
     await store.put_bytes(key, b"%PDF pool")
     pool_class = marker_workers.MarkerPool.__ray_metadata__.modified_class
     pool = pool_class.__new__(pool_class)
-    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=0))
+    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=0, marker_max_image_mb_per_document=0))
     counted, chunks = [], []
     pool._get_page_count = lambda path: counted.append(Path(path).read_bytes()) or 3
 
@@ -261,6 +263,7 @@ async def test_a_docling_worker_converts_its_own_copy_of_the_upload(store):
     await store.put_bytes(key, b"%PDF docling")
     worker_class = docling_workers.DoclingWorker.__ray_metadata__.modified_class
     worker = worker_class.__new__(worker_class)
+    worker.document_timeout = None
     worker.converter = SimpleNamespace(convert=lambda path, page_range: Path(path).read_bytes())
 
     assert await worker.convert(PooledFile("/node-a/copy.pdf", key)) == b"%PDF docling"

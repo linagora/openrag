@@ -24,6 +24,7 @@ the Secure-flag heuristic, and mapping :class:`OIDCFlowError` to responses.
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from api.dependencies.auth import current_user
@@ -350,10 +351,8 @@ async def me(request: Request):
     session_expires_at = None
     if oidc_session and oidc_session.get("session_expires_at"):
         exp = oidc_session["session_expires_at"]
-        try:
-            session_expires_at = exp.isoformat()
-        except AttributeError:
-            session_expires_at = str(exp)
+        # Stored in UTC without tzinfo. Say so, or a browser reads it as its local time.
+        session_expires_at = exp.replace(tzinfo=UTC).isoformat() if isinstance(exp, datetime) else str(exp)
 
     return {
         "user_id": user.get("id"),

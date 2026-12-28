@@ -73,7 +73,12 @@ from core.ports.object_store import (
 )
 from core.utils import consts
 from core.utils.cancellation import wait_out
-from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import (
+    InvalidObjectKeyError,
+    ObjectNotFoundError,
+    ObjectOutsideStoreError,
+    ObjectStoreError,
+)
 from core.utils.logging import get_logger
 from core.utils.object_keys import (
     LEGACY,
@@ -353,7 +358,7 @@ class FsObjectStore(ObjectStore):
             raise OSError(errno.ELOOP, os.strerror(errno.ELOOP)) from exc
         if resolved == self._root or not resolved.is_relative_to(self._root):
             logger.bind(key=key).warning("An object path resolves outside the store's root.")
-            raise ObjectStoreError(f"The path of {key!r} leaves the store's root.", key=key)
+            raise ObjectOutsideStoreError(f"The path of {key!r} leaves the store's root.", key=key)
 
     def _lock(self, path: Path) -> threading.Lock:
         return self._locks[hash(path) % _LOCK_STRIPES]

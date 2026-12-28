@@ -20,7 +20,12 @@ from core.observability.file_fence_metrics import record_file_fence_renewal_fail
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import NoIndexableContentError
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    EmbedderChangedDuringIndexingError,
+    FileFenceLostError,
+    NoIndexableContentError,
+)
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
@@ -33,7 +38,7 @@ from services.workers.pipeline_builder import (
 from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY, remove_attempt_vectors
 
 if TYPE_CHECKING:
     from core.ports.object_store import ObjectStore
@@ -149,13 +154,6 @@ class IndexerWorker:
             if not renewed:
                 return
 
-    async def holds_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> bool:
-        """Whether this task still holds the file's fence; always True without fences."""
-        if self._file_fence_repo is None or not holder_id or not file_id:
-            return True
-        fence = await self._file_fence_repo.get(partition=partition, file_id=file_id)
-        return fence is not None and fence.holder_id == holder_id
-
     async def close_stage_writer(self) -> None:
         if self._stage_writer is not None:
             await self._stage_writer.close()
@@ -203,11 +201,16 @@ class IndexerWorker:
         embedder_name: str | None = None,
         callback_url: str | None = None,
         callback_token: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
         require_existing_partition: bool = False,
         resolved_prompts: dict[str, str] | None = None,
         on_failure_report: Callable[[], None] | None = None,
         fence_holder_id: str | None = None,
         before_success: Callable[[], Awaitable[None]] | None = None,
+        attempt: int | None = None,
+        lease_owner: str | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+        on_catalog_write: Callable[[bool | None], None] | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -217,7 +220,8 @@ class IndexerWorker:
 
         When *callback_url* is provided, a best-effort ``POST`` notification is
         sent to it once the task reaches a terminal state; never affects the
-        indexing outcome.
+        indexing outcome. It echoes *callback_metadata* when given, *metadata*
+        otherwise.
 
         *on_failure_report* is called once the failed run is cleaned up, right
         before its failure is reported.
@@ -229,14 +233,57 @@ class IndexerWorker:
         is still held, so the fence is released, the task completed and the
         callback sent only once the file is fully written. If it raises, the
         run fails like any other.
+
+        *attempt* and *lease_owner* are a queue attempt's fencing token, from
+        its claim. The task state receives them, the chunks and the stage
+        events carry the attempt, the catalog commit is refused unless the
+        attempt still holds its job, and a failed run removes only this
+        attempt's chunks. The worker doesn't release the file's fence itself
+        then: every attempt of a job holds it under the job's id, so a stale
+        attempt would release its successor's, and a retried job keeps it.
+        Settling or failing the attempt releases it, under the token, in the
+        same transaction, still before the callback.
+
+        *stop_requested* is asked before each pipeline stage: once it answers
+        True, the run fails with ``IndexingCancelledError``, the failure path
+        removes what it stored, and the task state records the cancel.
+
+        *on_catalog_write* is called with True right before the catalog write,
+        after every chunk of the run was stored; with False if the write then
+        surely wrote nothing (refused, or nothing to write); and with None if
+        its outcome is unknown (it failed for another reason, which can come
+        after the commit). A caller that stops the run can tell chunks that
+        can't be the file's from ones that may be. A stop that lands while the
+        write is in flight lets it finish first, for a bounded time
+        (``CATALOG_WRITE_WAIT_SECONDS``), so the hook tells its outcome. A
+        queue attempt whose write's outcome is unknown keeps its chunks when it
+        fails: the next attempt keeps them if the catalog names the job, and
+        removes them otherwise.
         """
+        if attempt is not None or lease_owner is not None:
+            if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
+                raise ValueError(
+                    "A queue attempt needs a positive attempt, a lease owner and its job id as fence holder"
+                )
         file_id = metadata.get("file_id", "")
+        if callback_metadata is None:
+            callback_metadata = metadata
         task = TaskRef(
-            task_id=task_id, partition=partition, file_id=metadata.get("file_id"), user_id=(user or {}).get("id")
+            task_id=task_id,
+            partition=partition,
+            file_id=metadata.get("file_id"),
+            user_id=(user or {}).get("id"),
+            attempt=attempt,
+            lease_owner=lease_owner,
         )
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
+        # A queue attempt's catalog write that raised for another reason than a
+        # refusal: it may have committed (the connection lost after the
+        # commit). Its chunks then stay; the next attempt keeps them if the
+        # catalog names the job, and removes them otherwise.
+        catalog_outcome_unknown = False
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
         # Holds the upload's local copy from the load to the end of the
@@ -262,6 +309,8 @@ class IndexerWorker:
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
+                # Each run of a queue job writes its own stage history.
+                attempt=attempt if attempt is not None else 1,
                 deliver=self._stage_writer.publish if self._stage_writer is not None else None,
             )
             if self._stage_writer is not None:
@@ -283,13 +332,16 @@ class IndexerWorker:
                 "indexation_config": indexation_config,
                 "embedder_name": embedder_name,
             }
+            if attempt is not None:
+                row["attempt"] = attempt
+                row["vector_write_guard"] = lambda: self._task_state.vector_write_guard(task)
             # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
             # for this partition; each stage prefers its row value over the
             # process-wide disk default. Absent keys leave the disk fallback.
             if resolved_prompts:
                 row.update(resolved_prompts)
             if isinstance(self._pipeline, IndexingPipeline):
-                row = await self._pipeline.run(row, stage_tracker=stage_tracker)
+                row = await self._pipeline.run(row, stage_tracker=stage_tracker, stop_requested=stop_requested)
             else:
                 row = await self._pipeline.run(row)
             await _release_local_upload(local_upload, log)
@@ -307,23 +359,63 @@ class IndexerWorker:
                 replaced_original = (
                     await cleaner.original_of(file_id, partition) if replace and cleaner is not None else None
                 )
-                wrote_catalog = await _write_catalog_record(
-                    doc_repo=self._document_repo,
-                    task_id=task_id,
-                    metadata=metadata,
-                    partition=partition,
-                    user=user,
-                    replace=replace,
-                    indexation_config=catalog_config,
-                    indexed_at=indexed_at,
-                    chunk_count=stored_count,
-                    require_existing_partition=require_existing_partition,
-                    workspace_ids=workspace_ids,
-                    embedder_fingerprint=row.get("embedder_fingerprint"),
-                    degraded_stages=degraded_stages,
-                    fence_holder_id=fence_holder_id,
-                )
+                # Committed with the file: an attempt that takes over a
+                # committed job has no tags of its own to write (#1635).
+                queue_topic_tags = _topic_tags_to_write(row, indexation_config) if attempt is not None else None
+                if on_catalog_write is not None:
+                    on_catalog_write(True)
+                try:
+                    write = _write_catalog_record(
+                        doc_repo=self._document_repo,
+                        task_id=task_id,
+                        metadata=metadata,
+                        partition=partition,
+                        user=user,
+                        replace=replace,
+                        indexation_config=catalog_config,
+                        indexed_at=indexed_at,
+                        chunk_count=stored_count,
+                        require_existing_partition=require_existing_partition,
+                        workspace_ids=workspace_ids,
+                        embedder_fingerprint=row.get("embedder_fingerprint"),
+                        degraded_stages=degraded_stages,
+                        fence_holder_id=fence_holder_id,
+                        queue_attempt=attempt,
+                        queue_owner=lease_owner,
+                        queue_topic_tags=queue_topic_tags,
+                    )
+                    wrote_catalog = await (
+                        write if on_catalog_write is None else _catalog_write_outliving_a_stop(write, on_catalog_write)
+                    )
+                except (FileFenceLostError, CatalogWriteNotStartedError, EmbedderChangedDuringIndexingError):
+                    # Refused, or never begun (no connection, no transaction): nothing
+                    # was written, so this run's chunks aren't the file's.
+                    if on_catalog_write is not None:
+                        on_catalog_write(False)
+                    raise
+                except Exception:
+                    if attempt is not None:
+                        catalog_outcome_unknown = True
+                        if on_catalog_write is not None:
+                            on_catalog_write(None)
+                        raise
+                    # A lost response can follow a successful commit. Finish
+                    # the same workspace, tag and cleanup steps in that case.
+                    try:
+                        committed = await self._document_repo.catalog_write_landed(
+                            partition, file_id, fence_holder_id, indexed_at
+                        )
+                    except Exception:  # noqa: BLE001 - a failed read cannot justify deletion
+                        committed = None
+                    if committed is not True:
+                        catalog_outcome_unknown = committed is None
+                        if catalog_outcome_unknown:
+                            log.warning("Catalog outcome unknown, keeping this task's chunks")
+                        raise
+                    wrote_catalog = True
                 if not wrote_catalog:
+                    if on_catalog_write is not None:
+                        on_catalog_write(False)
                     raise RuntimeError("Catalog row was not written after vector indexing")
                 catalog_written = True
                 await _delete_replaced_chunks_after_catalog(
@@ -335,7 +427,7 @@ class IndexerWorker:
                     # Before the fence is released: once it is, another
                     # replace of this file can start.
                     await cleaner.delete_unreferenced([replaced_original])
-            if self._topic_tag_repo is not None:
+            if attempt is None and self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
                     topic_tag_repo=self._topic_tag_repo,
                     row=row,
@@ -345,11 +437,12 @@ class IndexerWorker:
                 )
             if before_success is not None:
                 await before_success()
-            await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+            if attempt is None:
+                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
             completion_outcome = await self._task_state.complete(task, degraded_stages)
             if completion_outcome == "cancelled":
-                log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
+                log.info("Task was cancelled or lost its lease after the catalog commit; suppressing terminal callback")
                 return {
                     "stored_count": row.get("stored_count", 0),
                     "stage": row.get("stage", ""),
@@ -370,15 +463,17 @@ class IndexerWorker:
                 should_cleanup_vectors = row is not None and (
                     row.get("stored_count", 0) > 0 or row.get("stage") == "store_failed"
                 )
-                if not catalog_written and should_cleanup_vectors:
+                if not catalog_written and not catalog_outcome_unknown and should_cleanup_vectors:
                     await _cleanup_indexed_vectors(
                         vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
                         collection=self._collection,
                         metadata=metadata,
                         partition=partition,
                         task_id=task_id,
+                        attempt=attempt,
                     )
-                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+                if attempt is None:
+                    await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
                 tb = traceback.format_exc()
                 if on_failure_report is not None:
                     on_failure_report()
@@ -411,7 +506,7 @@ class IndexerWorker:
                     partition,
                     file_id,
                     "error",
-                    metadata,
+                    callback_metadata,
                     callback_token=callback_token,
                     failure=failure,
                 )
@@ -422,7 +517,7 @@ class IndexerWorker:
             # a failed run.
             log.info("File indexed successfully.")
             await send_indexing_callback(
-                callback_url, partition, file_id, "success", metadata, callback_token=callback_token
+                callback_url, partition, file_id, "success", callback_metadata, callback_token=callback_token
             )
             return {
                 "stored_count": row.get("stored_count", 0),
@@ -478,6 +573,63 @@ def _with_embedder_provenance(
     return {**(indexation_config or {}), **provenance}
 
 
+#: How long a run stopped while its catalog write is in flight waits for that
+#: write's outcome. Within the queue worker's stop budget: a stopped run waits
+#: either for this or for a vector write in flight, never both.
+CATALOG_WRITE_WAIT_SECONDS = 10.0
+
+#: Catalog writes still running after a stop gave up waiting for them, held
+#: until they end: the event loop keeps only a weak reference to a task.
+_outliving_writes: set[asyncio.Future[Any]] = set()
+
+
+def _read_outcome(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _catalog_write_outliving_a_stop(
+    write: Awaitable[bool], on_catalog_write: Callable[[bool | None], None]
+) -> bool:
+    """Run the catalog *write*; stopped meanwhile, tell *on_catalog_write* whether it wrote, then stop.
+
+    The write is one transaction under the attempt's token: it commits or it
+    doesn't, whatever the stop. Cancelled along with the run, its outcome
+    would be unknown, and the caller couldn't tell whether the run's chunks
+    are the file's: another attempt of the job may have committed the file
+    meanwhile, under the same job id. So a stop lets the write finish, for
+    at most ``CATALOG_WRITE_WAIT_SECONDS``. One that surely wrote nothing
+    (refused for a lost fence, never begun, or nothing to write) takes the announcement
+    back (``False``). One whose outcome is unknown says so (``None``): still
+    going after the wait, cancelled, or failed for another reason, which can
+    come after the commit (a connection lost on its release). Its chunks
+    then stay, since removing them could remove the file's.
+    """
+    task = asyncio.ensure_future(write)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.wait({task}, timeout=CATALOG_WRITE_WAIT_SECONDS)
+        except asyncio.CancelledError:
+            pass  # stopped again: decide on what is known now
+        if not task.done():
+            _outliving_writes.add(task)
+            task.add_done_callback(_outliving_writes.discard)
+            task.add_done_callback(_read_outcome)
+            on_catalog_write(None)
+        elif task.cancelled():
+            on_catalog_write(None)
+        elif isinstance(
+            task.exception(), (FileFenceLostError, CatalogWriteNotStartedError, EmbedderChangedDuringIndexingError)
+        ) or (task.exception() is None and not task.result()):
+            on_catalog_write(False)
+        elif task.exception() is not None:
+            # Lost the connection, say, possibly after the commit.
+            on_catalog_write(None)
+        raise
+
+
 async def _write_catalog_record(
     *,
     doc_repo: Any,
@@ -494,6 +646,9 @@ async def _write_catalog_record(
     embedder_fingerprint: dict[str, str | None] | None = None,
     degraded_stages: list[str] | None = None,
     fence_holder_id: str | None = None,
+    queue_attempt: int | None = None,
+    queue_owner: str | None = None,
+    queue_topic_tags: list[str] | None = None,
 ) -> bool:
     """Record an indexed file in the catalog, which is what makes it visible.
 
@@ -504,6 +659,14 @@ async def _write_catalog_record(
     A new file consumes the file slot reserved under ``task_id``: a
     quota-capped upload runs under its reservation's id (#664). Any other task
     holds no slot, and the insert counts the file instead.
+
+    ``queue_attempt`` and ``queue_owner``, a queue attempt's fencing token:
+    the commit is refused unless that attempt still holds its job, and it
+    records the job as the file's ``indexed_by_job``. A queue insert also
+    records the workspaces its attachment is for (``workspace_ids``), by the
+    rows they name now, so a later attempt finishes that attachment rather
+    than replaying it (#1645). ``queue_topic_tags`` are the file's topic tags,
+    written in the same transaction (#1635); ``None`` leaves its tags alone.
     """
     file_id = metadata.get("file_id", "")
     file_metadata = {key: value for key, value in metadata.items() if key != "page"}
@@ -513,6 +676,11 @@ async def _write_catalog_record(
         config_kwargs["embedder_fingerprint"] = embedder_fingerprint
     if fence_holder_id is not None:
         config_kwargs["fence_holder_id"] = fence_holder_id
+    if queue_attempt is not None or queue_owner is not None:
+        config_kwargs["queue_attempt"] = queue_attempt
+        config_kwargs["queue_owner"] = queue_owner
+        if queue_topic_tags is not None:
+            config_kwargs["queue_topic_tags"] = queue_topic_tags
     if replace:
         return await doc_repo.update_file_in_partition(
             file_id=file_id,
@@ -526,6 +694,8 @@ async def _write_catalog_record(
             **config_kwargs,
         )
 
+    if queue_attempt is not None and workspace_ids:
+        config_kwargs["queue_workspace_ids"] = list(workspace_ids)
     return await doc_repo.add_file_to_partition(
         file_id=file_id,
         partition=partition,
@@ -551,19 +721,26 @@ async def _cleanup_indexed_vectors(
     metadata: dict[str, Any],
     partition: str,
     task_id: str,
+    attempt: int | None = None,
 ) -> None:
+    """Remove the chunks this run stored; a queue attempt's only, never another attempt's."""
     file_id = metadata.get("file_id")
     if vector_store is None or not file_id or not task_id:
         return
     try:
         if await vector_store.collection_exists(collection):
-            await vector_store.delete_by_filter(
-                {
-                    "partition": partition,
-                    "file_id": file_id,
-                    INDEXING_TASK_ID_METADATA_KEY: str(task_id),
-                }
-            )
+            if attempt is not None:
+                await remove_attempt_vectors(
+                    vector_store, partition=partition, file_id=file_id, job_id=task_id, attempt=attempt
+                )
+            else:
+                await vector_store.delete_by_filter(
+                    {
+                        "partition": partition,
+                        "file_id": file_id,
+                        INDEXING_TASK_ID_METADATA_KEY: str(task_id),
+                    }
+                )
     except Exception:
         # Preserve the original indexing failure. A later file delete still runs
         # the broader partition/file cleanup path if this best-effort sweep fails.
@@ -590,6 +767,22 @@ async def _delete_replaced_chunks_after_catalog(
         )
 
 
+def _topic_tags_to_write(row: dict[str, Any], indexation_config: dict[str, Any] | None) -> list[str] | None:
+    """The tags this run gives the file; ``None`` to leave the file's tags as they are."""
+    has_topic_tags = "topic_tags" in row
+    # Mirrors IndexationPipelineConfig.enable_topic_tagging: an absent key means
+    # disabled, so a re-index under a preset that never enabled tagging still
+    # clears tags left behind by an earlier run.
+    topic_tagging_disabled = indexation_config is not None and not indexation_config.get("enable_topic_tagging", False)
+    if not has_topic_tags and not topic_tagging_disabled:
+        return None
+
+    raw_tags = row.get("topic_tags", [])
+    if not isinstance(raw_tags, list):
+        raise TypeError("topic_tags must be a list of strings")
+    return [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
+
+
 async def _replace_topic_tags_if_needed(
     *,
     topic_tag_repo: Any,
@@ -598,23 +791,16 @@ async def _replace_topic_tags_if_needed(
     partition: str,
     indexation_config: dict[str, Any] | None,
 ) -> None:
+    """Replace the document's topic tags with a Ray run's, after its catalog commit.
+
+    A queue attempt's are written in the commit itself (``queue_topic_tags``).
+    """
     file_id = metadata.get("file_id", "")
     if not file_id:
         return
-
-    has_topic_tags = "topic_tags" in row
-    # Mirrors IndexationPipelineConfig.enable_topic_tagging: an absent key means
-    # disabled, so a re-index under a preset that never enabled tagging still
-    # clears tags left behind by an earlier run.
-    topic_tagging_disabled = indexation_config is not None and not indexation_config.get("enable_topic_tagging", False)
-    if not has_topic_tags and not topic_tagging_disabled:
+    tags = _topic_tags_to_write(row, indexation_config)
+    if tags is None:
         return
-
-    raw_tags = row.get("topic_tags", [])
-    if not isinstance(raw_tags, list):
-        raise TypeError("topic_tags must be a list of strings")
-
-    tags = [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
     await topic_tag_repo.delete_by_document(file_id, partition=partition)
     if not tags:
         return

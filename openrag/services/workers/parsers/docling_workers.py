@@ -55,7 +55,7 @@ from docling_core.types.doc.document import (
 from pydantic import PrivateAttr
 
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
-from .docling_runtime import build_converter
+from .docling_runtime import DoclingDocumentTimeout, build_converter, convert_within_bound
 from .pdf_conversion import DoclingConversion, DoclingResult
 from .pooled_input import local_path, pool_actor_name
 
@@ -315,7 +315,8 @@ def _page_markdown(
 @ray.remote
 class DoclingWorker:
     def __init__(self):
-        self.converter = build_converter()
+        self.document_timeout = load_config().loader.docling_document_timeout
+        self.converter = build_converter(self.document_timeout)
 
     async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
@@ -326,7 +327,13 @@ class DoclingWorker:
         async with local_path(file) as file_path:
             with torch.no_grad():
                 return await asyncio.to_thread(
-                    self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
+                    convert_within_bound,
+                    self.converter,
+                    str(file_path),
+                    page_range or DEFAULT_PAGE_RANGE,
+                    self.document_timeout,
+                    # The upload's name: the local copy of its object has another.
+                    Path(file).name,
                 )
 
 
@@ -395,12 +402,21 @@ class DoclingPool:
             finally:
                 await self._queue.put(actor)
 
-        return await retry_with_backoff(
-            attempt,
-            max_retries=self.config.loader.docling_max_task_retry,
-            base_delay=self.config.loader.docling_retry_base_delay,
-            task_description=description,
-        )
+        try:
+            return await retry_with_backoff(
+                attempt,
+                max_retries=self.config.loader.docling_max_task_retry,
+                base_delay=self.config.loader.docling_retry_base_delay,
+                task_description=description,
+                no_retry=(DoclingDocumentTimeout,),
+            )
+        except TimeoutError as exc:
+            # Raised as itself: Ray pickles the error without its ``__cause__``,
+            # so under its wrapper the loader could not tell it from another timeout.
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is None:
+                raise
+            raise DoclingDocumentTimeout(stopped.message) from exc
 
 
 class RayDoclingConversion:
@@ -437,20 +453,36 @@ class RayDoclingConversion:
                 task_description=f"DoclingLoader PDF loading ({Path(file_path).name})",
             )
         except Exception as exc:
-            # The pool found the file unreadable: raise that error, not the Ray
-            # wrapper around it (see ``RayMarkerConversion.convert``).
+            # The pool found the file unreadable, or Docling stopped at its bound:
+            # raise that error, not the Ray wrapper around it (see
+            # ``RayMarkerConversion.convert``).
             invalid = find_cause(exc, InvalidDocumentError)
-            if invalid is None:
-                raise
-            raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is not None:
+                raise DoclingDocumentTimeout(stopped.message) from exc
+            raise
         return [result]
+
+
+def _out_of_memory_message(limit_mb: int) -> str:
+    if limit_mb > 0:
+        # The setting, not a ceiling known to apply: a child refuses one at or
+        # below its baseline and lowers one above a limit it inherited.
+        return (
+            f"Docling ran out of memory parsing this PDF. DOCLING_PARSE_MEMORY_LIMIT_MB is {limit_mb} MiB; "
+            "if the child ran under it, raising it may let this file index."
+        )
+    return "Docling ran out of memory parsing this PDF."
 
 
 class DoclingLoader(BasePooledParser):
     """``BasePooledParser`` facade over a Docling conversion.
 
     Materialises ``Document.raw_bytes`` to a temporary file, hands it to its
-    ``DoclingConversion`` (the Ray pool: ``RayDoclingConversion``), and converts
+    ``DoclingConversion`` (the Ray pool, ``RayDoclingConversion``, or the local
+    engine, ``local_docling_engine``), and converts
     the results of its page chunks into a ``ProcessedDocument`` with one
     ``TextBlock`` per page and one ``ImageBlock`` per picture.  Image captioning
     is left to the downstream caption stage: each picture is printed in its
@@ -459,8 +491,10 @@ class DoclingLoader(BasePooledParser):
     was.
     """
 
-    def __init__(self, conversion: DoclingConversion) -> None:
+    def __init__(self, conversion: DoclingConversion, *, memory_limit_mb: int) -> None:
         self._conversion = conversion
+        # DOCLING_PARSE_MEMORY_LIMIT_MB of the configuration the conversion was built with.
+        self._memory_limit_mb = memory_limit_mb
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -568,7 +602,12 @@ class DoclingLoader(BasePooledParser):
         )
 
     async def _dispatch(self, file_path: PooledFile | str) -> list[DoclingResult]:
-        return await self._conversion.convert(file_path)
+        try:
+            return await self._conversion.convert(file_path)
+        except MemoryError as exc:
+            # Name the memory failure up front, and the setting that decides it,
+            # so an admin can act from the jobs view.
+            raise MemoryError(_out_of_memory_message(self._memory_limit_mb)) from exc
 
     @staticmethod
     def _build_text_blocks(

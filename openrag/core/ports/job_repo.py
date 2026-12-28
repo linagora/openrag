@@ -55,8 +55,80 @@ QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted",
 #: fencing token no longer matches, nothing changed: the worker drops its
 #: result. ``committed``: a cancel of a job whose catalog commit happened,
 #: which only ends ``COMPLETED`` (I8): the worker still owns the job and
-#: finishes it.
-QueueSettleOutcome = Literal["settled", "stale", "committed"]
+#: finishes it. ``deleted``: a completion of a job whose file a delete holds or
+#: removed after its commit; the job ended ``CANCELLED`` with ``deleted``,
+#: and no success callback is due.
+QueueSettleOutcome = Literal["settled", "stale", "committed", "deleted"]
+
+
+#: What ``cancel_job`` did. ``cancelled``: the job was queued and is now
+#: ``CANCELLED``. ``requested``: it is running, and stops at its next stage
+#: boundary. ``committed``: its catalog commit already happened,
+#: so the cancel is a no-op and the job completes. ``already_terminal``,
+#: ``unknown``: nothing to cancel.
+QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_terminal", "unknown"]
+
+
+@dataclass(frozen=True)
+class UnservedFailResult:
+    """What one pass of failing the jobs a Ray backend will never run did.
+
+    ``examined`` and ``last_id`` let the caller page through the candidates
+    (``after=last_id``) without meeting the same skipped job again; a pass that
+    examined fewer than its limit reached the end. ``lock_acquired`` is false
+    when the sweeper's lock was busy: nothing was examined, so a zero is not an
+    answer.
+    """
+
+    lock_acquired: bool = False
+    failed: tuple[str, ...] = field(default_factory=tuple)
+    examined: int = 0
+    last_id: str | None = None
+
+
+@dataclass(frozen=True)
+class QueueLaneStats:
+    """What one lane's queue looks like right now, for the metrics.
+
+    ``queued`` counts every ``QUEUED`` job of the lane, including one waiting
+    out a retry delay. ``oldest_waiting_seconds`` is the age, since its
+    ``available_at``, of the oldest job a worker could claim now; ``None`` when
+    none can be: a job in its backoff, one with a cancel requested, one whose
+    partition was deleted, and a replace behind another job's fence are not
+    waiting for a worker, so a dependency outage does not read as a lane that
+    has stopped draining.
+
+    The clock is ``available_at``, not the moment the job became claimable: a
+    replace has its enqueue time there, so once the fence it waited behind is
+    released it counts its whole fenced wait, until a worker claims it. The
+    stored state has no release time to start from.
+    """
+
+    queued: int
+    oldest_waiting_seconds: float | None
+
+
+@dataclass(frozen=True)
+class QueueLaneHealth:
+    """What is going wrong in one lane right now, for the metrics.
+
+    ``expired_leases``: running jobs whose lease ended and that no sweeper
+    round has taken back yet. ``heartbeat_lag_seconds``: the longest time since
+    a running job's last heartbeat. ``waiting_on_dependency``: queued jobs whose
+    last run found a service they need down, the age being the longest time
+    between a job's first such failure and its last. ``committed_unfinished``: jobs whose file is in the catalog
+    but that haven't ended, the oldest counted from ``files.indexed_at``, set
+    when the job began writing the file: such a job is retried with no limit,
+    never failed, so nothing else would tell. Every age is ``0`` when nothing
+    is counted.
+    """
+
+    expired_leases: int = 0
+    heartbeat_lag_seconds: float = 0.0
+    waiting_on_dependency: int = 0
+    oldest_dependency_wait_seconds: float = 0.0
+    committed_unfinished: int = 0
+    oldest_committed_unfinished_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -100,6 +172,10 @@ class QueueCallback:
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
+    def queue_admission(self, job_id: str) -> AbstractAsyncContextManager[Any]:
+        """Hold one session across the claim, enqueue, and any cleanup."""
+        raise NotImplementedError
+
     @abstractmethod
     async def enqueue(
         self,
@@ -109,8 +185,15 @@ class JobRepository(ABC):
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
         callback_token: str | None = None,
+        _connection: Any | None = None,
     ) -> IndexationJob:
-        """Create a job and reserve its quota and fence atomically."""
+        """Create a job and reserve its quota and fence atomically.
+
+        Count a replacement after removing the queued jobs it supersedes.
+        If admission would exceed either unfinished job cap, the adapter
+        rejects the whole operation with HTTP 429 (``INDEXING_QUEUE_LIMIT_REACHED``).
+        ``extra.limit`` identifies the cap as ``partition`` or ``user``.
+        """
 
     @abstractmethod
     async def claim_jobs(
@@ -138,16 +221,33 @@ class JobRepository(ABC):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
+        degraded_stages: Sequence[str] | None = None,
     ) -> QueueSettleOutcome:
         """End a live attempt ``COMPLETED`` (T4) or ``CANCELLED`` (T10's end).
+
+        ``degraded_stages``: the enrichment stages that degraded, recorded on a
+        completed job as the Ray path records them. A list, even an empty one,
+        replaces what the job holds; ``None`` (omitted) keeps it, so the stages
+        a catalog commit recorded on the job survive a completion that doesn't
+        restate them.
 
         Guarded by the fencing token ``(job_id, attempt, owner)`` and
         ``SERIALIZING``; the same transaction releases the file's fence, the
         quota slot when the commit did not consume it, and the content claim.
         A cancel of a committed job returns ``committed`` and changes nothing
         (I6, I8), unless a delete holds the file's fence: the delete removes
-        what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
-        (D20).
+        what the job wrote, so the job ends ``CANCELLED`` with ``deleted``.
+        A completion ends that way too, returning ``deleted``, when a
+        delete holds the fence, or when a stop was requested and no catalog
+        row names the job any more: a commit is refused once a cancel is
+        requested, so a request on a completing job came after its commit, and
+        with the row the commit wrote gone, a delete removed the file. A stop
+        request alone doesn't: while the catalog row still names the job, the
+        completion settles ``settled``.
+
+        A ``CANCELLED`` settle that ends the job also records its staged
+        upload for cleanup in the same transaction, as a cancel of a queued
+        job does, so an answer lost after the commit can't leave it behind.
         """
 
     @abstractmethod
@@ -175,12 +275,86 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
-        """Return a live attempt to the queue on shutdown, uncharged (T7).
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
+        """Return a live attempt to the queue on shutdown, uncharged, and say what it did.
 
-        A job with a cancel requested ends ``CANCELLED`` instead, since nothing
-        else would settle it; so does a committed job whose file a delete holds
-        (D20). ``False``: the attempt is stale.
+        ``QUEUED``: requeued. ``CANCELLED``: ended instead, under this
+        attempt's token, since nothing else would settle it: a cancel asked
+        before the commit, or a committed file a delete holds. The caller then
+        settles the job's upload. ``None``: the attempt is stale, and nothing
+        changed. Told by the transaction that did it: a later read of the
+        job's row can fail after the commit.
+        """
+
+    def vector_write_guard(
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    ) -> AbstractAsyncContextManager[None]:
+        """Hold an attempt's vector write reservation independently of its lease."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
+        """Cancel one queue job, queued or held by a worker.
+
+        A queued job ends ``CANCELLED`` at once, releasing its fence, slot and
+        content claim, its upload handed to the staged-upload cleanup. A running
+        one gets ``cancel_requested``. Either way, a job whose commit already
+        happened is left to complete.
+        """
+
+    async def has_running_file_job(self, partition: str, file_id: str) -> bool:
+        """Whether a queue attempt can still have vector writes in flight."""
+        raise NotImplementedError
+
+    async def count_unfinished_partition_jobs(self, partition: str) -> int:
+        """How many queue jobs of *partition* are queued or running: Ray's active tasks, for the queue."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def cancel_file_jobs(
+        self,
+        partition: str,
+        file_id: str,
+        *,
+        reason: str = "deleted",
+        delete_holder_id: str | None = None,
+    ) -> int | None:
+        """Cancel every unfinished queue job of a file, for its delete.
+
+        Queued ones end ``CANCELLED`` with ``error_code = reason``, running ones
+        get ``cancel_requested``, all in one transaction; with
+        ``delete_holder_id`` the delete takes the file's fence over in that
+        transaction too, so no job of the file can commit after it.
+        Returns None if the partition was absent.
+        Returns how many jobs this call cancelled or asked to stop: ``0``, with
+        nothing changed, when the partition doesn't exist, as
+        ``cancel_partition_jobs``. With ``delete_holder_id``, raises
+        ``ConflictError`` (409), with nothing changed, when another delete or a
+        metadata update holds the fence while its lease runs: a delete takes
+        over indexing only, and a retry by the same delete holder takes its own
+        fence again. Without it, the fence isn't checked.
+
+        For a delete only, whose catalog row goes next, under the fence it took
+        over: a committed job's requeued attempt ends ``CANCELLED`` here too,
+        and the removal of its chunks waits until no catalog row names the job.
+        The catalog's own deletes cancel in their transaction instead
+        (``remove_file_from_partition``, ``delete_partition``).
+        """
+
+    @abstractmethod
+    async def cancel_partition_jobs(self, partition: str, *, reason: str = "deleted") -> int:
+        """``cancel_file_jobs`` for every file of a partition being deleted.
+
+        One transaction with the partition's row locked, in a fixed number of
+        statements whatever its size: the job rows are locked by those
+        statements, and no advisory lock is taken per job or per upload key,
+        so a large partition fits in Postgres's shared lock table. ``0``, with
+        nothing changed, when the partition doesn't exist: an orphan job of a
+        partition already gone is left to the sweeper.
+
+        For a delete only, as ``cancel_file_jobs``. A partition delete does the
+        same in its own transaction (``PgPartitionRepository.delete_partition``),
+        so a deleted partition leaves no queued job behind (#1604).
         """
 
     @abstractmethod
@@ -192,6 +366,46 @@ class JobRepository(ABC):
         left on rows settled over an hour ago, and purges settled queue rows
         past retention. Skips, with ``lock_acquired=False``, when another
         process holds the lock.
+        """
+
+    @abstractmethod
+    async def fail_abandoned_ray_jobs(self, *, error: str, before: datetime, limit: int = 100) -> int:
+        """Fail the Ray tasks a switch to the queue left unfinished; returns how many.
+
+        With ``INDEXING_BACKEND=queue`` no Ray tracker runs, so a Ray row
+        (``lane IS NULL``) still unfinished and untouched since ``before`` has
+        no one left to settle it (IDX_03, "Switching a deployment between
+        backends"). Each ends ``FAILED`` and gives back its fence, quota slot and
+        content claim (``task:<id>``).
+        One whose worker still renews its file's fence is running, however old
+        its row, and is left alone until that lease lapses.
+        A task that died between its catalog commit and its report ends ``FAILED``
+        too, with its file indexed: nothing records which Ray task wrote a file,
+        and ``fail_orphaned_jobs`` ends it the same way on the Ray backend.
+        """
+
+    @abstractmethod
+    async def count_unserved_queue_jobs(self) -> int:
+        """Queue jobs waiting in a lane, which a Ray backend never claims.
+
+        ``QUEUED`` ones, and running ones whose lease expired: their worker is
+        gone, and the sweeper is about to queue them again.
+        """
+
+    @abstractmethod
+    async def fail_unserved_queue_jobs(
+        self, *, error: str, limit: int = 100, after: str | None = None
+    ) -> UnservedFailResult:
+        """Fail the ``QUEUED`` queue jobs, for a deployment that went back to Ray.
+
+        Ends each ``FAILED`` with ``dependency_unavailable`` (a retryable code),
+        releases its fence, slot and content claim, and records its upload for
+        cleanup. Returns the ids failed, whose callbacks the caller sends.
+        Looks at ``limit`` candidates after id ``after``. A job whose locks are
+        busy, and one that already committed its file (I8: it never ends
+        ``FAILED``), is left queued. Such a job keeps its file's fence, so the
+        file refuses a replace, a metadata update and a copy into it until a
+        queue worker finishes the job or the file is deleted, which cancels it.
         """
 
     @abstractmethod
@@ -219,7 +433,7 @@ class JobRepository(ABC):
         """Create the record, or advance it. Terminal states never regress."""
 
     @abstractmethod
-    async def get_job(self, job_id: str) -> IndexationJob | None: ...
+    async def get_job(self, job_id: str, *, _connection: Any = None) -> IndexationJob | None: ...
 
     @abstractmethod
     async def count_unsettled_jobs(self, *, created_before: datetime) -> int:
@@ -283,12 +497,43 @@ class JobRepository(ABC):
         """Read list counts and matching actor task states in one snapshot."""
 
     @abstractmethod
+    def upload_release(self, *, job_id: str, object_key: str | None) -> AbstractAsyncContextManager[bool]:
+        """Whether a queue job that ended may delete its staged upload now, held until the context exits.
+
+        ``False`` while another unfinished queue job uses the same key (a
+        replacement admitted with it): that job reads it, and the last one
+        using it deletes it. Holds the key's lock, which an enqueue of the key
+        takes too, so no job can adopt the key between the check and the
+        deletion done inside the context. The worker deadline limits the
+        caller's wait. A filesystem delete still draining after cancellation
+        keeps the lock and connection until it exits. ``True`` with no key.
+        """
+
+    @abstractmethod
     def task_list_snapshot(self) -> AbstractAsyncContextManager[JobListSnapshot]:
         """Open one repeatable-read snapshot for task-list metadata and page reads."""
 
     @abstractmethod
-    async def count_jobs(self) -> dict[str, int]:
-        """Return durable task counts grouped by status."""
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        """Return durable task counts grouped by status, without the ``exclude_ids`` rows."""
+
+    @abstractmethod
+    async def check_queue_readable(self) -> None:
+        """Raise unless the queue's table can be read: readiness with the queue backend."""
+
+    @abstractmethod
+    async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        """The queue's depth and oldest wait for each lane that has a ``QUEUED`` job.
+
+        A lane with none is absent: the caller fills in the zeros.
+        """
+
+    @abstractmethod
+    async def queue_lane_health(self) -> dict[str, QueueLaneHealth]:
+        """The leases, outage waits and unfinished commits of each lane that has any.
+
+        A lane with none is absent: the caller fills in the zeros.
+        """
 
     @abstractmethod
     async def get_job_states(
@@ -355,3 +600,13 @@ class JobRepository(ABC):
     @abstractmethod
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:
         """Drop finished records past retention so the table stays bounded."""
+
+    @abstractmethod
+    async def list_deleted_partitions(self, *, after: str | None = None, limit: int = 1000) -> list[str]:
+        """The partitions job rows still name that no longer exist, ordered by name.
+
+        Job rows outlive their partition until retention drops them, so these
+        are the deleted partitions whose chunks a delete may have left behind:
+        the orphan sweep visits them as well as the live ones. A keyset page:
+        ``after`` is the last name of the previous one.
+        """

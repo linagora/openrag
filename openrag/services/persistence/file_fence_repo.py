@@ -8,6 +8,7 @@ from typing import Any
 import asyncpg
 from core.models.catalog import TERMINAL_TASK_STATES, FileFence, FileFenceKind
 from core.ports.file_fence_repo import FileFenceRepository
+from services.persistence.errors import translates_postgres_errors
 
 _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 
@@ -48,19 +49,23 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
  WHERE partition_name = $1 AND file_id = $2
 """
 
-# Hands a released fence to the file's oldest QUEUED queue job. Safe only once
-# T12 and T13 (IDX_03B_SPEC) cancel a file's or a partition's queued jobs in
-# the delete's own transaction: until then a replacement still queued behind a
-# file delete gets the fence and would index the deleted file again, and since
-# ``jobs`` has no foreign key to ``partitions``, a partition deleted and
-# recreated hands it to a stale QUEUED job of the old one. Nothing claims queue
-# jobs yet, so the queue must stay disabled until T12 and T13 land.
+# Hands a released fence to the file's oldest QUEUED queue job. A file's or a
+# partition's delete cancels its queued jobs in its own transaction (#1604),
+# so none is left to take it. ``jobs`` has no foreign key to
+# ``partitions``, though: a job of a partition deleted by a path that doesn't
+# cancel (a crash, a manual delete) outlives it. The partition id survives on the job to prevent
+# handing it the new partition's fence. A job without one matches no partition.
 _HANDOFF_SQL = """
 UPDATE file_fences AS fence
    SET holder_kind = 'index', holder_id = pending.id
   FROM (
       SELECT id FROM jobs
        WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL AND status = 'QUEUED'
+         AND EXISTS (
+             SELECT 1 FROM partitions p
+              WHERE p.partition = jobs.partition
+                AND p.id = jobs.partition_id
+         )
        ORDER BY created_at, id
        LIMIT 1
   ) AS pending
@@ -100,6 +105,7 @@ _ACQUIRE_ATTEMPTS = 5
 _CREATION_LOCK_KEY = "hashtextextended(json_build_array($1::text, $2::text)::text, 876326915)"
 
 
+@translates_postgres_errors
 class PgFileFenceRepository(FileFenceRepository):
     def __init__(self, pool_getter: Callable[[], asyncpg.Pool]) -> None:
         self._pool_getter = pool_getter
@@ -132,6 +138,11 @@ class PgFileFenceRepository(FileFenceRepository):
     @staticmethod
     async def try_lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> bool:
         return await connection.fetchval(f"SELECT pg_try_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
+
+    @staticmethod
+    async def lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> None:
+        """The lock every fence acquire takes first, waited for: until commit, no new holder of the file."""
+        await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
 
     async def _acquire_in_transaction(
         self,
@@ -266,8 +277,12 @@ class PgFileFenceRepository(FileFenceRepository):
         )
         return _row_to_fence(row) if row is not None else None
 
-    async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
-        row = await self.pool.fetchrow(_LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES)
+    async def get_live(
+        self, *, partition: str, file_id: str, _connection: asyncpg.Connection | None = None
+    ) -> FileFence | None:
+        row = await (_connection if _connection is not None else self.pool).fetchrow(
+            _LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES
+        )
         return _row_to_fence(row) if row is not None else None
 
 

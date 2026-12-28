@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 
 import pytest
 from core.config.model_endpoints import ModelEndpointRow, embedder_fingerprint
-from core.utils.exceptions import ConflictError
+from core.utils.exceptions import ConflictError, EmbedderChangedDuringIndexingError
 from services.orchestrators.model_endpoint_service import _refuse_unacknowledged_repoint
 from services.persistence.document_repo import _refuse_if_embedder_changed
 from services.storage.postgres_store import PostgresStore
@@ -221,7 +221,7 @@ class TestEditRacingIndexing:
             assert await _still_waiting(record)
             await tx.commit()
 
-        with pytest.raises(ConflictError) as exc:
+        with pytest.raises(EmbedderChangedDuringIndexingError) as exc:
             await record
         assert exc.value.code == "EMBEDDER_CHANGED_DURING_INDEXING"
 
