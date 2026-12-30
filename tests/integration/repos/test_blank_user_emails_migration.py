@@ -49,13 +49,15 @@ async def previous_db():
     finally:
         await admin.close()
 
-    cfg = _alembic_config(name)
-    await asyncio.to_thread(command.upgrade, cfg, PREVIOUS)
-    conn = await asyncpg.connect(_admin_dsn().rsplit("/", 1)[0] + f"/{name}")
+    conn = None
     try:
+        cfg = _alembic_config(name)
+        await asyncio.to_thread(command.upgrade, cfg, PREVIOUS)
+        conn = await asyncpg.connect(_admin_dsn().rsplit("/", 1)[0] + f"/{name}")
         yield conn, cfg
     finally:
-        await conn.close()
+        if conn is not None:
+            await conn.close()
         admin = await _connect_admin()
         if admin is not None:
             try:
@@ -74,7 +76,8 @@ async def _emails(conn: asyncpg.Connection) -> dict[str, str | None]:
 
 async def test_upgrade_clears_blank_emails_only(previous_db):
     conn, cfg = previous_db
-    before = {"blank": "", "spaces": "  ", "none": None, "jeanne": "jeanne@example.org"}
+    blank = {"empty": "", "spaces": "  ", "tab": "\t", "newline": " \r\n", "wide": "\u00a0\u3000"}
+    before = {**blank, "none": None, "jeanne": "jeanne@example.org", "padded": "\tada@example.org "}
     for name, email in before.items():
         await conn.execute(
             "INSERT INTO users (display_name, email, is_admin, file_count, created_at) VALUES ($1, $2, false, 0, now())",
@@ -85,7 +88,7 @@ async def test_upgrade_clears_blank_emails_only(previous_db):
     await asyncio.to_thread(command.upgrade, cfg, REVISION)
 
     after = await _emails(conn)
-    assert after == {**before, "blank": None, "spaces": None}
+    assert after == {**before, **dict.fromkeys(blank)}
 
     # The downgrade restores nothing, and upgrading again changes nothing.
     await asyncio.to_thread(command.downgrade, cfg, PREVIOUS)
