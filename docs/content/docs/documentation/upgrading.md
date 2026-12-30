@@ -816,7 +816,21 @@ Before restarting the MCP server, choose the option that matches the API:
 - **Docker Compose with embedded Ray:** after the API is ready, run the MCP
   process inside the API container so Ray can discover the running cluster.
   From `infra/compose/`, use the same Compose files as for the API. For example,
-  with the `openrag` service, run as the image’s application user:
+  with the `openrag` service, first check that a second process can find the
+  API's running completion tracker. Run as the image's `openrag` user because
+  `exec` skips the entrypoint and the numeric UID can vary between builds.
+
+  ```bash
+  docker compose exec -T -u openrag -e RAY_ADDRESS=auto openrag uv run python - <<'PY'
+  import ray
+  ray.init(address="auto")
+  ray.get_actor("TaskCompletionTracker", namespace="openrag")
+  print("Found the API's completion tracker")
+  PY
+  ```
+
+  If the check fails, verify the API is ready and that you selected the right
+  container. Do not start a second Ray cluster. Once the check passes, run:
 
   ```bash
   docker compose exec -u openrag -e RAY_ADDRESS=auto openrag uv run -m api.mcp.server

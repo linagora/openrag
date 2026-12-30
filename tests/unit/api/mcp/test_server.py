@@ -569,6 +569,37 @@ async def test_mcp_refuses_an_embedded_cluster_before_starting_anything(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_mcp_does_not_bootstrap_workers_when_auto_discovery_fails(monkeypatch):
+    calls = _mcp_startup(monkeypatch, "ray")
+    monkeypatch.setenv("RAY_ADDRESS", "auto")
+
+    def no_cluster(*, address, ignore_reinit_error):
+        assert address == "auto"
+        calls.append("ray.init")
+        raise ConnectionError("No running Ray instance")
+
+    monkeypatch.setattr(server.ray, "init", no_cluster)
+    with pytest.raises(ConnectionError, match="No running Ray instance"):
+        await server._startup()
+
+    assert calls == ["ray.init"]
+    assert server._container is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_rejects_ray_address_on_the_queue_backend(monkeypatch):
+    calls = _mcp_startup(monkeypatch, "queue")
+    monkeypatch.setenv("RAY_ADDRESS", "auto")
+
+    with pytest.raises(ConfigError, match="RAY_ADDRESS") as exc:
+        await server._startup()
+
+    assert exc.value.code == "INDEXING_BACKEND_CONFLICT"
+    assert calls == []
+    assert server._container is None
+
+
+@pytest.mark.asyncio
 async def test_a_refused_configuration_stops_the_mcp_server_before_anything_starts(monkeypatch):
     calls = _mcp_startup(monkeypatch, "queue")
     monkeypatch.delenv("INDEXING_SECRETS_KEY")
