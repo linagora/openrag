@@ -62,6 +62,11 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _normalize_email(email: str | None) -> str | None:
+    """The email as stored: trimmed, lowercased, and ``NULL`` when blank."""
+    return (email.strip().lower() or None) if email else None
+
+
 def _as_user_conflict(exc: asyncpg.UniqueViolationError) -> ConflictError:
     """A 409 naming the field another user already holds, never its value.
 
@@ -196,9 +201,9 @@ class PgUserRepository(UserRepository):
         wire it here. ``token`` / ``token_hash`` should be set out-of-band
         via :meth:`set_user_token`; this method does NOT generate one.
 
-        ``external_user_id`` is normalized: an empty string is coerced to
-        ``NULL`` so the UNIQUE constraint allows multiple users with no
-        external id, instead of raising a UniqueViolation on the second
+        ``external_user_id`` and ``email`` are normalized: a blank string is
+        coerced to ``NULL`` so the UNIQUE constraint allows multiple users
+        without one, instead of raising a UniqueViolation on the second
         insert.
         """
         try:
@@ -211,7 +216,7 @@ class PgUserRepository(UserRepository):
                 """,
                 user.display_name,
                 (user.external_user_id.strip() or None) if user.external_user_id else None,
-                (user.email.strip().lower() if user.email else None),
+                _normalize_email(user.email),
                 user.is_admin,
                 user.file_quota,
                 user.file_count,
@@ -304,7 +309,7 @@ class PgUserRepository(UserRepository):
             if key not in allowed:
                 continue
             if key == "email" and isinstance(value, str):
-                value = value.strip().lower()
+                value = _normalize_email(value)
             params.append(value)
             sets.append(f"{key} = ${len(params)}")
         if not sets:
@@ -755,7 +760,7 @@ class PgUserRepository(UserRepository):
                 """,
                 display_name,
                 (external_user_id.strip() or None) if external_user_id else None,
-                (email.strip().lower() if email else None),
+                _normalize_email(email),
                 token_hash,
                 is_admin,
                 file_quota,

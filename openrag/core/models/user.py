@@ -35,12 +35,13 @@ class UserBase(BaseModel):
             raise ValueError("Use a positive limit, a negative value for unlimited, or null to inherit.")
         return value
 
-    @field_validator("external_user_id", mode="before")
+    @field_validator("external_user_id", "email", mode="before")
     @classmethod
-    def _empty_external_id_to_none(cls, v):
+    def _blank_to_none(cls, v):
         # Coerce "" / whitespace to NULL so it can't collide on the unique index
-        # (Postgres allows many NULLs but only one empty string). This covers the
-        # update path too, which the repo-level create normalization does not.
+        # (Postgres allows many NULLs but only one empty string). For
+        # external_user_id this covers the update path too, which the repo-level
+        # create normalization does not.
         if isinstance(v, str) and not v.strip():
             return None
         return v

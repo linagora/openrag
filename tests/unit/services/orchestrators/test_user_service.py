@@ -422,6 +422,13 @@ async def test_update_user_validates_email():
         await _svc(repo).update_user(2, UserUpdate(email="bogus"))
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_email_is_none_but_still_an_update(blank):
+    # ``exclude_unset`` keeps the field, so sending a blank email still clears the stored one.
+    assert UserUpdate(email=blank).model_dump(exclude_unset=True) == {"email": None}
+    assert UserCreate(email=blank).email is None
+
+
 @pytest.mark.asyncio
 async def test_update_user_drops_mass_assignment_fields():
     """token / file_count / other non-profile columns must never reach the repo
