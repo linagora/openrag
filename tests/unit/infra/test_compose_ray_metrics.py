@@ -163,18 +163,3 @@ def test_embedded_ray_listens_on_loopback_unless_its_metrics_are_scraped():
     keywords = {kw.arg: ast.unparse(kw.value) for kw in _embedded_ray_init(tree).keywords}
 
     assert keywords["_node_ip_address"] == "None if metrics_port else '127.0.0.1'"
-
-
-def test_the_mcp_servers_embedded_ray_listens_on_loopback():
-    tree = ast.parse((REPO / "openrag/api/mcp/server.py").read_text(encoding="utf-8"))
-    embedded = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "init"
-        and any(kw.arg == "dashboard_host" for kw in node.keywords)
-    ]
-
-    assert len(embedded) == 1
-    assert {kw.arg: ast.unparse(kw.value) for kw in embedded[0].keywords}["_node_ip_address"] == "'127.0.0.1'"

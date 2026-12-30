@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from api.mcp import auth_context as ac
 from api.mcp import server
+from core.utils.exceptions import ConfigError
 from cryptography.fernet import Fernet
 from starlette.requests import Request
 from starlette.responses import Response
@@ -545,6 +546,7 @@ async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
     calls = _mcp_startup(monkeypatch, "ray")
+    monkeypatch.setenv("RAY_ADDRESS", "ray://head:10001")
 
     await server._startup()
 
@@ -552,9 +554,53 @@ async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_refused_configuration_stops_the_mcp_server_before_anything_starts(monkeypatch):
-    from core.utils.exceptions import ConfigError
+@pytest.mark.parametrize("address", [None, "", "   ", "local", " local ", "LOCAL"])
+async def test_mcp_refuses_an_embedded_cluster_before_starting_anything(monkeypatch, address):
+    calls = _mcp_startup(monkeypatch, "ray")
+    if address is not None:
+        monkeypatch.setenv("RAY_ADDRESS", address)
 
+    with pytest.raises(ConfigError, match="RAY_ADDRESS") as exc:
+        await server._startup()
+
+    assert exc.value.code == "MCP_RAY_ADDRESS_REQUIRED"
+    assert calls == []
+    assert server._container is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_does_not_bootstrap_workers_when_auto_discovery_fails(monkeypatch):
+    calls = _mcp_startup(monkeypatch, "ray")
+    monkeypatch.setenv("RAY_ADDRESS", "auto")
+
+    def no_cluster(*, address, ignore_reinit_error):
+        assert address == "auto"
+        calls.append("ray.init")
+        raise ConnectionError("No running Ray instance")
+
+    monkeypatch.setattr(server.ray, "init", no_cluster)
+    with pytest.raises(ConnectionError, match="No running Ray instance"):
+        await server._startup()
+
+    assert calls == ["ray.init"]
+    assert server._container is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_rejects_ray_address_on_the_queue_backend(monkeypatch):
+    calls = _mcp_startup(monkeypatch, "queue")
+    monkeypatch.setenv("RAY_ADDRESS", "auto")
+
+    with pytest.raises(ConfigError, match="RAY_ADDRESS") as exc:
+        await server._startup()
+
+    assert exc.value.code == "INDEXING_BACKEND_CONFLICT"
+    assert calls == []
+    assert server._container is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_configuration_stops_the_mcp_server_before_anything_starts(monkeypatch):
     calls = _mcp_startup(monkeypatch, "queue")
     monkeypatch.delenv("INDEXING_SECRETS_KEY")
 
@@ -576,23 +622,16 @@ def _ray_init_calls(monkeypatch, *, initialized: bool, address: str | None) -> l
     return calls
 
 
-def test_the_mcp_server_starts_an_embedded_ray_on_loopback(monkeypatch):
-    calls = _ray_init_calls(monkeypatch, initialized=False, address=None)
+@pytest.mark.parametrize("address", ["ray://head:10001", "auto"])
+def test_the_mcp_server_joins_the_cluster_ray_address_names(monkeypatch, address):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address=f"  {address}  ")
 
     server._start_ray()
 
-    assert calls == [{"dashboard_host": "127.0.0.1", "ignore_reinit_error": True, "_node_ip_address": "127.0.0.1"}]
+    assert calls == [{"address": address, "ignore_reinit_error": True}]
 
 
-def test_the_mcp_server_joins_the_cluster_ray_address_names(monkeypatch):
-    calls = _ray_init_calls(monkeypatch, initialized=False, address="ray://head:10001")
-
-    server._start_ray()
-
-    assert calls == [{"address": "ray://head:10001", "ignore_reinit_error": True}]
-
-
-@pytest.mark.parametrize("address", [None, "ray://head:10001"], ids=["embedded", "cluster"])
+@pytest.mark.parametrize("address", [None, "ray://head:10001"], ids=["unset", "configured"])
 def test_the_mcp_server_leaves_a_running_ray_alone(monkeypatch, address):
     calls = _ray_init_calls(monkeypatch, initialized=True, address=address)
 

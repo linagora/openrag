@@ -631,7 +631,7 @@ The commands use the variables of
    - **`ENABLE_RAY_SERVE=true`:** nothing more to do: the OpenRAG containers or pods
      deploy this release's API on the Ray cluster when they start.
 
-   Start this release's MCP server too, if you run one.
+   If you run a [standalone MCP server](#openrag-unreleased-standalone-mcp-server), check its backend settings before restarting it.
 
    Everyone signs in again. API tokens are not affected.
 
@@ -800,6 +800,50 @@ serves:
 This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
+
+## OpenRAG UNRELEASED: standalone MCP server
+
+Previously, a standalone MCP server without `RAY_ADDRESS` started its own Ray
+cluster. Two clusters sharing one database could mark each other's unfinished
+indexing jobs as failed after five minutes without an update and release their
+file quota slots. With Ray indexing, the MCP server now refuses to start if
+`RAY_ADDRESS` is unset, blank or `local`.
+
+Before restarting the MCP server, choose the option that matches the API:
+
+- **Shared [Ray cluster](/openrag/documentation/deploy_ray_cluster/):** use the
+  same head address as the API, for example `RAY_ADDRESS=ray://HEAD_IP:10001`.
+- **Docker Compose with embedded Ray:** after the API is ready, run the MCP
+  process inside the API container so Ray can discover the running cluster.
+  From `infra/compose/`, use the same Compose files as for the API. For example,
+  with the `openrag` service, first check that a second process can find the
+  API's running completion tracker. Run as the image's `openrag` user because
+  `exec` skips the entrypoint and the numeric UID can vary between builds.
+
+  ```bash
+  docker compose exec -T -u openrag -e RAY_ADDRESS=auto openrag uv run python - <<'PY'
+  import ray
+  ray.init(address="auto")
+  ray.get_actor("TaskCompletionTracker", namespace="openrag")
+  print("Found the API's completion tracker")
+  PY
+  ```
+
+  If the check fails, verify the API is ready and that you selected the right
+  container. Do not start a second Ray cluster. Once the check passes, run:
+
+  ```bash
+  docker compose exec -u openrag -e RAY_ADDRESS=auto openrag uv run -m api.mcp.server
+  ```
+
+  Substitute `openrag-cpu` for the CPU service. Set `auto` only on this command,
+  never in the shared `.env`: the API needs to start Ray first. If discovery
+  fails, check that the API is running in that container. The MCP port is
+  reachable on the Compose network only unless separately published.
+- **Postgres queue:** follow [indexing without Ray](#openrag-unreleased-indexing-without-ray)
+  for the entire deployment, including the workers, `FILE_FENCES=postgres` and
+  `INDEXING_SECRETS_KEY`. Unset `RAY_ADDRESS`. Switching only the MCP server
+  would leave its jobs without a queue worker.
 
 ## OpenRAG UNRELEASED: indexing without Ray
 

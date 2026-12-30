@@ -20,6 +20,7 @@ and never imported here.
 
 Run it with ``uv run -m api.mcp.server`` (serves at ``http://host:port<path>``,
 defaults ``0.0.0.0:8081/mcp``; configure via the ``OPENRAG_MCP_*`` env vars).
+With Ray indexing, set ``RAY_ADDRESS`` to join the API's cluster.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from api.mcp.auth_context import (
 from api.middleware.auth import AuthMiddleware
 from core.config import load_config
 from core.config.indexing_backend import check_indexing_backend, uses_ray
+from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.workers import ensure_worker_bootstrap, use_process_concurrency_limiter
@@ -73,23 +75,18 @@ def _service():
 
 
 def _start_ray() -> None:
-    """Start an embedded Ray, or join the cluster ``RAY_ADDRESS`` names, unless Ray is running."""
+    """Join the API's cluster without starting a second indexing runtime."""
     if ray.is_initialized():
         return
-    _ray_address = os.environ.get("RAY_ADDRESS")
-    if _ray_address:
-        # Attach to an external Ray cluster; the head node owns the dashboard.
-        ray.init(address=_ray_address, ignore_reinit_error=True)
-    else:
-        # Bind the Ray dashboard to localhost by default; it is
-        # unauthenticated (CVE-2023-48022). Override via RAY_DASHBOARD_HOST
-        # behind an auth proxy. The cluster is this one node, so its other
-        # ports listen on loopback too.
-        ray.init(
-            dashboard_host=os.environ.get("RAY_DASHBOARD_HOST", "127.0.0.1"),
-            ignore_reinit_error=True,
-            _node_ip_address="127.0.0.1",
+    address = os.environ.get("RAY_ADDRESS", "").strip()
+    if not address or address.lower() == "local":
+        raise ConfigError(
+            "Set RAY_ADDRESS to the API's Ray cluster (for example ray://<head-host>:10001, "
+            "or auto inside the running API container). The MCP server cannot start a separate "
+            "local cluster. Omit RAY_ADDRESS only if the whole deployment uses INDEXING_BACKEND=queue.",
+            code="MCP_RAY_ADDRESS_REQUIRED",
         )
+    ray.init(address=address, ignore_reinit_error=True)
 
 
 async def _startup() -> None:
