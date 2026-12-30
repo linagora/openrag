@@ -15,7 +15,7 @@ HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
 JSON_LOGS_ENV = {"LOG_FORMAT": "json", "RAY_DEDUP_LOGS": "0", "RAY_COLOR_PREFIX": "0", "TQDM_DISABLE": "1"}
 
 
-@pytest.mark.parametrize("service", ["openrag", "openrag-cpu"])
+@pytest.mark.parametrize("service", ["openrag", "openrag-cpu", "indexing-worker-cpu"])
 def test_compose_overlay_sets_the_companion_env(service):
     compose = yaml.safe_load((REPO_ROOT / "infra/compose/logging.docker-compose.yaml").read_text())
     env = compose["services"][service]["environment"]

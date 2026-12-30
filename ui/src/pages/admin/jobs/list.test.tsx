@@ -650,6 +650,26 @@ describe("JobListPage filters", () => {
     expect(screen.getByText("Workers 1 x 2")).not.toBeNull();
   });
 
+  it("shows task counts without guessing worker capacity", async () => {
+    getQueueInfoMock.mockResolvedValue({
+      workers: { total_slots: null, pool_size: null, max_per_actor: null },
+      tasks: {
+        active: 4,
+        active_statuses: { QUEUED: 2, SERIALIZING: 2 },
+        total_completed: 0,
+        total_cancelled: 0,
+        total_failed: 0,
+      },
+    });
+
+    renderJobs();
+
+    expect(await screen.findByText("Running 2")).not.toBeNull();
+    expect(screen.getByText("Queued 2")).not.toBeNull();
+    expect(screen.getByText("Busy")).not.toBeNull();
+    expect(screen.queryByText(/^Workers /)).toBeNull();
+  });
+
   it("handles unavailable queue information", async () => {
     getQueueInfoMock
       .mockRejectedValueOnce(new Error("queue unavailable"))

@@ -14,7 +14,9 @@ from typing import Literal
 from urllib.parse import quote
 
 from api.dependencies.auth import (
+    current_user_partitions,
     partitions_with_details,
+    require_partition_member_manager,
     require_partition_owner,
     require_partition_viewer,
 )
@@ -55,6 +57,18 @@ def _require_service_method(service, method_name: str):
     return method
 
 
+def _log_change_by_non_owner(user, user_partitions, partition: str, change: str, **details) -> None:
+    """Record a member change made by someone who doesn't own the partition: an admin (#287).
+
+    An owner's own changes need no record here; an admin's, member or not, would otherwise leave none.
+    """
+    if any(p.get("partition") == partition and p.get("role") == "owner" for p in user_partitions):
+        return
+    logger.bind(actor_user_id=user.get("id"), partition=partition, change=change, **details).info(
+        "Partition members changed by an admin who is not an owner"
+    )
+
+
 @router.get(
     "/",
     description="""List all accessible partitions.
@@ -66,10 +80,18 @@ Returns a list of partitions you have access to, including:
 - Additional partition metadata
 
 **Note:** Admins see all partitions; regular users see only their assigned partitions.
+
+**Parameters:**
+- `include_non_member`: admins only; also list the partitions the caller is not a
+  member of, without a `role`, so an admin can find a partition whose members they
+  manage. Those entries carry the partition's stored settings and document count.
+  Without `SUPER_ADMIN_MODE`, reading such a partition still takes a membership,
+  which an admin can give themselves. Ignored for other users.
 """,
 )
 async def list_existant_partitions(
     request: Request,
+    include_non_member: bool = Query(default=False),
     partitions=Depends(partitions_with_details),
     service=Depends(get_partition_service),
 ):
@@ -91,6 +113,9 @@ async def list_existant_partitions(
             if p.get("role") is not None:
                 row["role"] = p["role"]
             result.append(row)
+        if is_admin and include_non_member:
+            listed = {row["partition"] for row in result}
+            result.extend(dict(summary) for name, summary in summaries.items() if name not in listed)
     logger.debug("Returned list of existing partitions.", partition_count=len(result))
     return JSONResponse(status_code=status.HTTP_200_OK, content={"partitions": result})
 
@@ -502,7 +527,7 @@ Returns list of partition members with:
 - `added_at`: Membership creation time
 
 **Permissions:**
-- Requires partition owner role
+- Requires partition owner role, or an admin (no membership needed)
 
 **Role Types:**
 - `owner`: Full control (delete partition, manage users)
@@ -512,7 +537,7 @@ Returns list of partition members with:
 )
 async def list_partition_users(
     partition: str,
-    partition_owner=Depends(require_partition_owner),
+    member_manager=Depends(require_partition_member_manager),
     service=Depends(get_partition_service),
 ):
     """List all users who are members of the given partition."""
@@ -535,7 +560,7 @@ Returns a bounded page of non-member users with their display name and email,
 plus continuation metadata.
 
 **Permissions:**
-- Requires partition owner role
+- Requires partition owner role, or an admin (no membership needed)
 """,
 )
 async def list_partition_user_candidates(
@@ -543,7 +568,7 @@ async def list_partition_user_candidates(
     search: str = Query(..., max_length=200),
     cursor: int | None = Query(default=None, ge=0, le=2_147_483_647),
     limit: int = Query(default=25, ge=1, le=100),
-    partition_owner=Depends(require_partition_owner),
+    member_manager=Depends(require_partition_member_manager),
     service=Depends(get_partition_service),
 ):
     """List a searchable page of users who are not partition members."""
@@ -566,7 +591,7 @@ async def list_partition_user_candidates(
 - `role`: User's role - owner, editor, or viewer (form data, default: viewer)
 
 **Permissions:**
-- Requires partition owner role
+- Requires partition owner role, or an admin (no membership needed)
 
 **Role Capabilities:**
 - `owner`: Full control including user management
@@ -582,11 +607,13 @@ async def add_partition_user(
     partition: str,
     user_id: int = Form(...),
     role: RoleType = Form("viewer"),
-    partition_owner=Depends(require_partition_owner),
+    member_manager=Depends(require_partition_member_manager),
+    user_partitions=Depends(current_user_partitions),
     service=Depends(get_partition_service),
 ):
     """Add a user as a member of the given partition."""
     await service.add_member(partition=partition, user_id=user_id, role=role)
+    _log_change_by_non_owner(member_manager, user_partitions, partition, "add", user_id=user_id, role=role)
     return Response(status_code=status.HTTP_201_CREATED)
 
 
@@ -599,7 +626,7 @@ async def add_partition_user(
 - `user_id`: User identifier to remove
 
 **Permissions:**
-- Requires partition owner role
+- Requires partition owner role, or an admin (no membership needed)
 
 **Behavior:**
 - Removes user's access to the partition
@@ -614,11 +641,13 @@ when the user is the partition's last owner.
 async def remove_partition_user(
     partition: str,
     user_id: int,
-    partition_owner=Depends(require_partition_owner),
+    member_manager=Depends(require_partition_member_manager),
+    user_partitions=Depends(current_user_partitions),
     service=Depends(get_partition_service),
 ):
     """Remove a user from the given partition."""
     await service.remove_member(partition=partition, user_id=user_id)
+    _log_change_by_non_owner(member_manager, user_partitions, partition, "remove", user_id=user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -632,7 +661,7 @@ async def remove_partition_user(
 - `role`: New role - owner, editor, or viewer (form data)
 
 **Permissions:**
-- Requires partition owner role
+- Requires partition owner role, or an admin (no membership needed)
 
 **Role Types:**
 - `owner`: Full control (manage users, delete partition)
@@ -648,11 +677,13 @@ async def update_partition_user_role(
     partition: str,
     user_id: int,
     role: RoleType = Form(...),
-    partition_owner=Depends(require_partition_owner),
+    member_manager=Depends(require_partition_member_manager),
+    user_partitions=Depends(current_user_partitions),
     service=Depends(get_partition_service),
 ):
     """Update a user's role in the given partition."""
     await service.update_role(partition=partition, user_id=user_id, new_role=role)
+    _log_change_by_non_owner(member_manager, user_partitions, partition, "change_role", user_id=user_id, role=role)
     return Response(status_code=status.HTTP_200_OK)
 
 

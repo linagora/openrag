@@ -80,7 +80,9 @@ export function usePermissions(): Permissions {
     canCreatePartition: true,
     canRead: (role) => superAdmin || !!role,
     canWrite: (role) => superAdmin || (role ? WRITE_ROLES.has(role) : false),
-    canManageMembers: (role) => superAdmin || role === "owner",
+    // An admin manages any partition's members, even without SUPER_ADMIN_MODE;
+    // reading the partition still takes a role.
+    canManageMembers: (role) => isAdmin || role === "owner",
     canConfigurePartition: (role) => superAdmin || role === "owner",
   };
 }

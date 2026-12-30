@@ -37,6 +37,7 @@ class MarkerBackend:
         )
         self._pdftext_workers = loader.marker_pdftext_workers
         self._max_page_megapixels = loader.marker_max_page_megapixels
+        self._max_image_mb = loader.marker_max_image_mb_per_document
         self._converter_config = marker_runtime.converter_config(config)
 
     def prepare(self) -> dict[str, Any]:
@@ -54,8 +55,8 @@ class MarkerBackend:
         config["extract_images"] = extract_images
         return config, self._max_page_megapixels
 
-    def join(self, chunks: list[tuple[str, dict[str, Any]]]) -> tuple[str, dict[str, Any]]:
-        return marker_runtime.join_chunks(chunks)
+    def joiner(self, file_name: str) -> marker_runtime.ImageBudget:
+        return marker_runtime.ImageBudget(self._max_image_mb, file_name)
 
     def log_start(self) -> None:
         logger.info(

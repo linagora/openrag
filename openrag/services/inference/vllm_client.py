@@ -27,6 +27,7 @@ from core.config.endpoints import (
     custom_endpoint_override_enabled,
 )
 from core.embeddings import Embedder, embedder_registry
+from core.embeddings.embedder import embedding_request_permit
 from core.llm import LLM, llm_registry
 from core.observability.inference_metrics import record_inference, record_usage_from_response
 from core.utils.exceptions import (
@@ -640,7 +641,8 @@ class VLLMEmbedder(Embedder):
         if not texts:
             return []
         if len(texts) <= self._batch_size:
-            return await self._embed_batch(texts)
+            async with embedding_request_permit():
+                return await self._embed_batch(texts)
 
         # Keep each batch's start index: it is what turns a batch-local suspect
         # position back into a position in `texts`.
@@ -649,7 +651,9 @@ class VLLMEmbedder(Embedder):
         semaphore = asyncio.Semaphore(self._embed_concurrency)
 
         async def _run(batch: list[str], offset: int) -> list[list[float]]:
-            async with semaphore:
+            # This document's bound, then a permit of the budget every
+            # indexing file shares, when the caller set one.
+            async with semaphore, embedding_request_permit():
                 return await self._embed_batch(batch, offset=offset)
 
         # Explicit tasks so that when one batch fails we can cancel the rest:

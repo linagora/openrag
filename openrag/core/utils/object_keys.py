@@ -8,7 +8,7 @@ here, and the store adapters accept only keys :func:`parse_key` can read.
 Prefix          Key                                                     Holds
 ==============  ======================================================  =====================================
 ``originals/``  ``originals/{partition}/{file_id}/{upload_id}{suffix}``  an upload kept after indexing
-``uploads/``    ``uploads/{upload_id}{suffix}``                         an upload deleted once its job settles
+``uploads/``    ``uploads/{upload_id}{suffix}``                         an upload deleted once the last job using it settles
 ``tmp/``        ``tmp/{uuid}{suffix}``                                  a file read once, then deleted
 ``legacy/``     ``legacy/{path relative to data_dir}``                  a file stored before the object store
 ==============  ======================================================  =====================================
@@ -126,7 +126,7 @@ def original_key(partition: str, file_id: str, upload_id: str, suffix: str = "")
 
 
 def upload_key(upload_id: str, suffix: str = "") -> str:
-    """The key of an upload that is deleted once its job settles."""
+    """The key of an upload that is deleted once the last job using it settles."""
     return _finish(f"{UPLOADS}/{_leaf(upload_id, suffix)}")
 
 

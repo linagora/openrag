@@ -54,6 +54,13 @@ class _Backend:
     def chunk_args(self, page_range, **options):
         return (page_range, options)
 
+    def joiner(self, file_name):
+        return self
+
+    @staticmethod
+    def admit(chunk):
+        return chunk
+
     def join(self, chunks):
         markdown = "\n\n".join(text for text, _ in chunks)
         images = {key: image for _, found in chunks for key, image in found.items()}
@@ -115,7 +122,8 @@ def _dead(pid: int) -> bool:
         return False
     try:
         status = Path(f"/proc/{pid}/status").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Gone before the open, or between the open and the read.
         return True
     return "\nState:\tZ" in status
 

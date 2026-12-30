@@ -4,12 +4,19 @@ import asyncio
 import functools
 import os
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractAsyncContextManager, nullcontext
+from typing import TYPE_CHECKING, Any
 
 from core.config import load_config
+from core.ports.concurrency_limiter import ConcurrencyLimiter
 from core.utils.logging import get_logger
 from fast_langdetect import LangDetectConfig, LangDetector
 from services.inference.distributed_semaphore import DistributedSemaphore
+
+if TYPE_CHECKING:
+    from core.config.root import Settings
 
 logger = get_logger()
 
@@ -123,51 +130,88 @@ async def detect_language_off_loop(text: str, *, min_confidence: float = 0.0):
     )
 
 
-#: Set by :func:`use_process_local_semaphores`: the semaphores of a process
-#: that runs without Ray, by name. ``None``: the Ray actors.
-_process_local_semaphores: dict[str, asyncio.Semaphore] | None = None
+#: Set by :func:`use_concurrency_limiter`: the limiter of a process that runs
+#: without Ray. ``None``: the Ray semaphore actors.
+_concurrency_limiter: ConcurrencyLimiter | None = None
+
+#: A factory of permits: called once for each block that needs one.
+PermitFactory = Callable[[], AbstractAsyncContextManager[Any]]
 
 
-def use_process_local_semaphores() -> None:
-    """Bound this process's inference calls itself, instead of through Ray actors.
+def use_concurrency_limiter(settings: "Settings") -> ConcurrencyLimiter:
+    """Take this process's permits from a ``ConcurrencyLimiter``, instead of the Ray actors.
 
-    For a process that runs without a Ray cluster, such as a queue worker.
-    Each semaphore then bounds this process's calls only: N such processes
-    send up to N times the configured limit to an endpoint. Called before
-    the first inference call; again is a no-op.
+    For a process that runs without Ray: a queue worker, and the API with
+    ``INDEXING_BACKEND=queue``. The limiter is local to the process, with its
+    share of each budget among ``semaphore.limiter_pods`` pods
+    (:func:`~services.inference.concurrency_budgets.concurrency_budgets`).
+    Called before the first inference call, so every caller takes its permits
+    from it. Again, it keeps the first limiter and returns it: permits held on
+    one limiter can't be given back to another.
     """
-    global _process_local_semaphores
-    if _process_local_semaphores is None:
-        _process_local_semaphores = {}
+    global _concurrency_limiter
+    if _concurrency_limiter is None:
+        from services.inference.concurrency_budgets import concurrency_budgets
+        from services.inference.local_concurrency_limiter import LocalConcurrencyLimiter
+
+        budgets = concurrency_budgets(settings)
+        _concurrency_limiter = LocalConcurrencyLimiter(budgets)
+        logger.bind(pods=settings.semaphore.limiter_pods, **budgets).info(
+            "Inference calls are bounded by this process's concurrency limiter"
+        )
+    return _concurrency_limiter
 
 
-def inference_semaphore(name: str, max_concurrent_ops: int) -> DistributedSemaphore | asyncio.Semaphore:
-    """The semaphore named ``name``: the cluster's Ray actor, or this process's own.
+def concurrency_limiter() -> ConcurrencyLimiter | None:
+    """This process's limiter, ``None`` when its permits come from the Ray actors."""
+    return _concurrency_limiter
 
-    A process-local semaphore is created once per name, with the limit of its
-    first call, as the Ray actor is.
+
+def _ray_semaphore(name: str, max_concurrent_ops: int) -> DistributedSemaphore:
+    """The cluster's semaphore actor named ``name``, created with ``max_concurrent_ops`` if absent."""
+    return DistributedSemaphore(name=name, max_concurrent_ops=max_concurrent_ops)
+
+
+def llm_indexing_permits(settings: "Settings") -> PermitFactory:
+    """Permits for indexing's LLM calls (contextualization, topic tags).
+
+    ``llm_indexing`` of the limiter, or the Ray ``llmSemaphore``, created with
+    ``settings``' limit: ``load_config()`` may be another configuration.
     """
-    if _process_local_semaphores is None:
-        return DistributedSemaphore(name=name, max_concurrent_ops=max_concurrent_ops)
-    semaphore = _process_local_semaphores.get(name)
-    if semaphore is None:
-        semaphore = _process_local_semaphores[name] = asyncio.Semaphore(max_concurrent_ops)
-    return semaphore
+    limiter = _concurrency_limiter
+    if limiter is not None:
+        return lambda: limiter.permit("llm_indexing")
+    semaphore = _ray_semaphore("llmSemaphore", settings.semaphore.llm_semaphore)
+    return lambda: semaphore
 
 
-def get_llm_semaphore() -> DistributedSemaphore | asyncio.Semaphore:
-    """Return the semaphore for LLM calls."""
+def embed_indexing_permit() -> AbstractAsyncContextManager[Any]:
+    """A permit for one of indexing's embedding batches: ``embed_indexing`` of the limiter.
+
+    With Ray, none (a ``nullcontext``): there is no bound across files.
+    Read at each call, so an embedder built before the limiter was installed
+    still takes its permits.
+    """
+    limiter = _concurrency_limiter
+    return limiter.permit("embed_indexing") if limiter is not None else nullcontext()
+
+
+def get_llm_semaphore() -> AbstractAsyncContextManager[Any]:
+    """A permit for one of chat's map-reduce LLM calls.
+
+    ``llm_chat`` of the limiter, its own budget, so an indexing batch never
+    holds the permits chat waits for. With Ray, the ``llmSemaphore`` that
+    indexing shares.
+    """
+    if _concurrency_limiter is not None:
+        return _concurrency_limiter.permit("llm_chat")
     config = load_config()
-    return inference_semaphore("llmSemaphore", config.semaphore.llm_semaphore)
+    return _ray_semaphore("llmSemaphore", config.semaphore.llm_semaphore)
 
 
-def get_vlm_semaphore() -> DistributedSemaphore | asyncio.Semaphore:
-    """Return the semaphore for VLM calls."""
+def get_vlm_semaphore() -> AbstractAsyncContextManager[Any]:
+    """A permit for one image caption: ``vlm`` of the limiter, or the Ray ``vlmSemaphore``."""
+    if _concurrency_limiter is not None:
+        return _concurrency_limiter.permit("vlm")
     config = load_config()
-    return inference_semaphore("vlmSemaphore", config.semaphore.vlm_semaphore)
-
-
-def get_audio_semaphore() -> DistributedSemaphore | asyncio.Semaphore:
-    """Return the semaphore for audio transcription calls."""
-    config = load_config()
-    return inference_semaphore("audioSemaphore", config.loader.transcriber.max_concurrent_chunks)
+    return _ray_semaphore("vlmSemaphore", config.semaphore.vlm_semaphore)

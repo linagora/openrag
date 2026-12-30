@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
@@ -23,6 +24,11 @@ ADMIN_TOKEN = "admin-token-0123456789"
 TOKEN_A = "svc-a-token-0123456789abcdef"
 TOKEN_A2 = "svc-a-token-rotated-fedcba9876"
 TOKEN_B = "svc-b-token-0123456789abcdef"
+
+_WAITING_BACKENDS_SQL = """
+SELECT count(DISTINCT pid) FROM pg_locks
+WHERE NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+"""
 
 
 def _seed(external_user_id: str = "svc-a", token_env: str = "SVC_A_TOKEN", **overrides) -> SeedUserConfig:
@@ -577,6 +583,109 @@ class TestAdminToken:
         )
         assert outcome == {"svc-a": "skipped"}
         assert (await _auth_service(postgres_store).get_user_by_token_for_request(TOKEN_A))["id"] == 1
+
+    async def test_a_process_with_the_previous_auth_token_does_not_undo_a_rotation(
+        self, postgres_store: PostgresStore, logs
+    ):
+        """A rolling update: a pod with the new value starts, then one still holding
+        the old value starts later. The new token stays the admin's."""
+        repo = postgres_store.user_repo
+        auth = _auth_service(postgres_store)
+
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ""
+
+        assert (await auth.get_user_by_token_for_request(TOKEN_A))["id"] == 1
+        assert await auth.get_user_by_token_for_request(ADMIN_TOKEN) is None
+        assert any("was the admin token before and has been replaced" in line for line in logs)
+        assert not any(ADMIN_TOKEN in line or _hash_token(ADMIN_TOKEN) in line for line in logs)
+
+        # A value never used before still rotates it, and restarting with the
+        # current value changes nothing.
+        assert await repo.ensure_admin_user(TOKEN_B) == TOKEN_B
+        assert await repo.ensure_admin_user(TOKEN_B) == TOKEN_B
+        assert await repo.ensure_admin_user(TOKEN_A) == ""
+        assert (await auth.get_user_by_token_for_request(TOKEN_B))["id"] == 1
+
+    async def test_processes_starting_together_on_an_empty_database_all_boot(self, postgres_store: PostgresStore):
+        """No admin row to lock yet: they still apply their values one at a time,
+        instead of all inserting id 1 and failing on the primary key."""
+        await postgres_store.pool.execute("DELETE FROM users WHERE id = 1")
+        tokens = [ADMIN_TOKEN, TOKEN_A, TOKEN_B]
+
+        # The group is the outer context: if the wait times out, the lock is
+        # released, then the boots are cancelled and awaited.
+        async with asyncio.TaskGroup() as group, postgres_store.pool.acquire() as conn:
+            # SHARE lets every process read the empty table and holds back their
+            # inserts, so they overlap whatever the timing.
+            async with conn.transaction():
+                await conn.execute("LOCK TABLE users IN SHARE MODE")
+                boots = [group.create_task(postgres_store.user_repo.ensure_admin_user(token)) for token in tokens]
+                async with asyncio.timeout(10):
+                    while await conn.fetchval(_WAITING_BACKENDS_SQL) < len(tokens):
+                        await asyncio.sleep(0.01)
+
+        assert sorted(boot.result() for boot in boots) == sorted(tokens)
+        stored = await postgres_store.pool.fetchval("SELECT token FROM users WHERE id = 1")
+        retired = await postgres_store.pool.fetch("SELECT token_hash FROM retired_admin_tokens")
+        assert {stored, *(row["token_hash"] for row in retired)} == {_hash_token(token) for token in tokens}
+        assert len(retired) == 2
+
+    async def test_regenerating_before_a_rotation_does_not_let_the_old_auth_token_back(
+        self, postgres_store: PostgresStore
+    ):
+        """The answer to a leak: regenerate to cut the token at once, then rotate
+        the secret. An old pod restarting with the leaked value changes nothing."""
+        repo = postgres_store.user_repo
+        auth = _auth_service(postgres_store)
+        regenerated = (await repo.regenerate_user_token(1))["token"]
+
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ""
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+
+        assert (await auth.get_user_by_token_for_request(TOKEN_A))["id"] == 1
+        assert await auth.get_user_by_token_for_request(ADMIN_TOKEN) is None
+        assert await auth.get_user_by_token_for_request(regenerated) is None
+
+    async def test_regenerating_between_two_rotations_does_not_let_the_middle_auth_token_back(
+        self, postgres_store: PostgresStore
+    ):
+        """Each rotation records its AUTH_TOKEN as the last one written, not only
+        the first: the second rotation retires the value of the first."""
+        repo = postgres_store.user_repo
+        auth = _auth_service(postgres_store)
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+        await repo.regenerate_user_token(1)
+
+        assert await repo.ensure_admin_user(TOKEN_B) == TOKEN_B
+        assert await repo.ensure_admin_user(TOKEN_A) == ""
+
+        assert (await auth.get_user_by_token_for_request(TOKEN_B))["id"] == 1
+        assert await auth.get_user_by_token_for_request(TOKEN_A) is None
+
+    async def test_deleting_the_retired_hash_undoes_a_rotation(self, postgres_store: PostgresStore):
+        """The way back upgrading.md gives, with the hash computed outside OpenRAG."""
+        repo = postgres_store.user_repo
+        await repo.ensure_admin_user(TOKEN_A)
+        await postgres_store.pool.execute(
+            "DELETE FROM retired_admin_tokens WHERE token_hash = $1", hashlib.sha256(ADMIN_TOKEN.encode()).hexdigest()
+        )
+
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ADMIN_TOKEN
+        assert await repo.ensure_admin_user(TOKEN_A) == ""
+
+    async def test_auth_token_still_overrides_a_regenerated_admin_token(self, postgres_store: PostgresStore):
+        """regenerate_token does not retire the token it replaces: the operator's
+        AUTH_TOKEN is written back at the next startup, as before."""
+        repo = postgres_store.user_repo
+        regenerated = (await repo.regenerate_user_token(1))["token"]
+
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ADMIN_TOKEN
+
+        auth = _auth_service(postgres_store)
+        assert (await auth.get_user_by_token_for_request(ADMIN_TOKEN))["id"] == 1
+        assert await auth.get_user_by_token_for_request(regenerated) is None
 
     async def test_an_unmanaged_account_is_never_cleared(self, postgres_store: PostgresStore):
         repo = postgres_store.user_repo

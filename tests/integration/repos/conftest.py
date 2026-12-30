@@ -150,7 +150,9 @@ TRUNCATE TABLE
     prompts,
     files,
     partitions,
-    users
+    users,
+    retired_admin_tokens,
+    last_auth_token
 RESTART IDENTITY CASCADE
 """
 
@@ -169,4 +171,5 @@ async def _clean_db(postgres_store: PostgresStore):
     # resume: each test starts them from the beginning, as a new process does.
     job_repo = postgres_store.job_repo
     job_repo._expired_cursor = job_repo._orphan_cursor = job_repo._leftover_cursor = None
+    job_repo._abandoned_ray_cursor = None
     yield

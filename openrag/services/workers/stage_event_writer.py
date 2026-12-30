@@ -141,7 +141,7 @@ class StageEventWriter:
             summary = pending.get(task_id)
             if summary is None or _summary_order(marker) > _summary_order(summary):
                 pending[task_id] = marker
-            elif not summary.known_loss:
+            elif marker.attempt == summary.attempt and not summary.known_loss:
                 pending[task_id] = summary.model_copy(
                     update={
                         "known_loss": True,
@@ -264,19 +264,35 @@ class StageEventWriter:
         return accepted
 
     def finish_task(self, tracker: StageTracker) -> None:
-        """Retain a bounded terminal tail while its final write is pending."""
+        """Retain a bounded terminal tail while its final write is pending.
+
+        Only *tracker* is unregistered: a later attempt of the same task may
+        have registered its own under the same task id meanwhile (a queue job
+        reclaimed while its earlier attempt unwinds), and it keeps being
+        sampled.
+        """
         tracker.finish_task()
-        self._trackers.pop(tracker.task_id, None)
+        if self._trackers.get(tracker.task_id) is tracker:
+            del self._trackers[tracker.task_id]
         snapshot = tracker.snapshot()
         self._put_live(snapshot)
-        self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)
-        self._terminal.move_to_end(tracker.task_id)
-        if (
-            snapshot.summary.expected_final_sequence is not None
-            and self._acknowledged.get((tracker.task_id, snapshot.summary.attempt), 0)
-            < snapshot.summary.expected_final_sequence
-        ):
-            self._track_pending_ack((tracker.task_id, snapshot.summary.attempt))
+        previous = self._terminal.get(tracker.task_id)
+        if previous is not None and _summary_order(snapshot.summary) < _summary_order(previous[1].summary):
+            # A newer attempt already left its terminal tail: keep it (a loss
+            # found afterwards still has it to mark), and account for the
+            # older tail being dropped instead of silently replacing it.
+            self._record_terminal_eviction(tracker.task_id, snapshot)
+        else:
+            if previous is not None:
+                self._record_terminal_eviction(tracker.task_id, previous[1])
+            self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)
+            self._terminal.move_to_end(tracker.task_id)
+            if (
+                snapshot.summary.expected_final_sequence is not None
+                and self._acknowledged.get((tracker.task_id, snapshot.summary.attempt), 0)
+                < snapshot.summary.expected_final_sequence
+            ):
+                self._track_pending_ack((tracker.task_id, snapshot.summary.attempt))
         self._expire_terminal()
         self._refresh_metrics()
 
@@ -378,7 +394,12 @@ class StageEventWriter:
         ):
             previous = overflow_marker
         if previous is None or _summary_order(summary) >= _summary_order(previous):
-            if previous is not None and previous.known_loss and not summary.known_loss:
+            if (
+                previous is not None
+                and previous.attempt == summary.attempt
+                and previous.known_loss
+                and not summary.known_loss
+            ):
                 summary = summary.model_copy(
                     update={
                         "known_loss": True,
@@ -399,7 +420,7 @@ class StageEventWriter:
                 # trackers; this defers only callers that bypass that gate.
                 self._dropped_summaries += 1
                 record_stage_event_drop("summary_overflow")
-                self._mark_snapshot_loss(summary.task_id)
+                self._mark_snapshot_loss(summary.task_id, summary.attempt)
                 self._remember_incomplete(summary.task_id)
                 self._event_ready.set()
                 self._refresh_summary_capacity()
@@ -409,7 +430,7 @@ class StageEventWriter:
                 evicted_task_id, evicted_summary = self._summaries.popitem(last=False)
                 self._dropped_summaries += 1
                 record_stage_event_drop("summary_overflow")
-                self._mark_snapshot_loss(evicted_task_id)
+                self._mark_snapshot_loss(evicted_task_id, evicted_summary.attempt)
                 self._remember_incomplete(evicted_task_id)
                 if not self._queue_summary_overflow_marker(evicted_summary):
                     # Defensive fallback for callers that bypass the admission
@@ -427,7 +448,7 @@ class StageEventWriter:
                     self._summaries.move_to_end(evicted_task_id)
                     self._dropped_summaries += 1
                     record_stage_event_drop("summary_overflow")
-                    self._mark_snapshot_loss(summary.task_id)
+                    self._mark_snapshot_loss(summary.task_id, summary.attempt)
                     self._remember_incomplete(summary.task_id)
                     self._event_ready.set()
                     self._refresh_summary_capacity()
@@ -444,7 +465,7 @@ class StageEventWriter:
         previous = self._summary_overflow_markers.get(task_id)
         if previous is not None:
             candidates.append(previous)
-        snapshot = self.snapshot_for_task(task_id)
+        snapshot = self._snapshot_for_attempt(task_id, summary.attempt)
         if snapshot is not None:
             candidates.append(snapshot.summary)
         latest = max(candidates, key=_summary_order)
@@ -482,10 +503,10 @@ class StageEventWriter:
         previous = self._live_pending.get(task_id)
         if previous is None or _summary_order(snapshot.summary) >= _summary_order(previous.summary):
             if previous is None and len(self._live_pending) >= self._queue_capacity:
-                evicted_task_id, _ = self._live_pending.popitem(last=False)
+                evicted_task_id, evicted = self._live_pending.popitem(last=False)
                 self._dropped_live_snapshots += 1
                 record_stage_event_drop("live_snapshot_overflow")
-                self._mark_snapshot_loss(evicted_task_id)
+                self._mark_snapshot_loss(evicted_task_id, evicted.summary.attempt)
                 self._remember_incomplete(evicted_task_id)
             self._live_pending[task_id] = snapshot
             self._live_pending.move_to_end(task_id)
@@ -538,7 +559,12 @@ class StageEventWriter:
                         summary = queue.pop(task_id)
                         previous = summaries_by_task.get(task_id)
                         if previous is None or _summary_order(summary) >= _summary_order(previous):
-                            if previous is not None and previous.known_loss and not summary.known_loss:
+                            if (
+                                previous is not None
+                                and previous.attempt == summary.attempt
+                                and previous.known_loss
+                                and not summary.known_loss
+                            ):
                                 summary = summary.model_copy(update={"known_loss": True})
                             summaries_by_task[task_id] = summary
                         task_ids.add(task_id)
@@ -699,7 +725,8 @@ class StageEventWriter:
                         task_count=len(failed_task_ids),
                     )
                 for task_id in result.missing_parent_task_ids:
-                    self._mark_snapshot_loss(task_id)
+                    for attempt in {item.attempt for item in (*events, *summaries) if item.task_id == task_id}:
+                        self._mark_snapshot_loss(task_id, attempt)
                     dropped_events = sum(event.task_id == task_id for event in events)
                     has_summary = any(summary.task_id == task_id for summary in summaries)
                     self._dropped_events += dropped_events
@@ -726,16 +753,10 @@ class StageEventWriter:
             if not task_events and was_loss_marker and reason == "write_failed":
                 continue
 
-            candidates = list(task_summaries)
-            pending = self._summaries.get(task_id)
-            if pending is not None:
-                candidates.append(pending)
-            overflow_marker = self._summary_overflow_markers.get(task_id)
-            if overflow_marker is not None:
-                candidates.append(overflow_marker)
-            snapshot = self.snapshot_for_task(task_id)
-            if snapshot is not None:
-                candidates.append(snapshot.summary)
+            # The writer coalesces summaries by task. Only the newest failed
+            # attempt can supply its loss marker, never a successful successor.
+            attempt = max(item.attempt for item in (*task_events, *task_summaries))
+            candidates = self._loss_candidates(task_id, attempt, task_summaries)
             if not candidates:
                 if not task_events:
                     continue
@@ -809,21 +830,17 @@ class StageEventWriter:
         dropped_events = queued_events[self._queue_capacity :]
         self._events = deque(retained_events)
         set_stage_event_queue_size(len(self._events))
-        dropped_task_ids = {event.task_id for event in dropped_events}
+        dropped_attempts = {(event.task_id, event.attempt) for event in dropped_events}
         if dropped_events:
             self._dropped_events += len(dropped_events)
             record_stage_event_drop("queue_full", len(dropped_events))
-            for task_id in dropped_task_ids:
-                self._queue_loss_marker_for_events(
-                    task_id,
-                    [event for event in dropped_events if event.task_id == task_id],
-                    summaries,
-                )
+            for task_id, attempt in dropped_attempts:
+                self._queue_loss_marker_for_attempt(task_id, attempt, summaries)
             for event in dropped_events:
                 self._single_event_timeouts.pop(event.event_id, None)
 
         for summary in summaries:
-            if summary.task_id in dropped_task_ids and not summary.known_loss:
+            if (summary.task_id, summary.attempt) in dropped_attempts and not summary.known_loss:
                 summary = summary.model_copy(
                     update={
                         "known_loss": True,
@@ -833,29 +850,19 @@ class StageEventWriter:
             self._put_latest_summary(summary)
         self._event_ready.set()
 
-    def _queue_loss_marker_for_events(
+    def _queue_loss_marker_for_attempt(
         self,
         task_id: str,
-        events: Sequence[StageProgressEvent],
+        attempt: int,
         summaries: Sequence[StageProgressSummary] = (),
     ) -> None:
-        self._mark_snapshot_loss(task_id)
-        latest_event = max(events, key=lambda event: (event.attempt, event.sequence))
-        candidates = [summary for summary in summaries if summary.task_id == task_id]
-        pending = self._summaries.get(task_id)
-        if pending is not None:
-            candidates.append(pending)
-        overflow_marker = self._summary_overflow_markers.get(task_id)
-        if overflow_marker is not None:
-            candidates.append(overflow_marker)
-        snapshot = self.snapshot_for_task(task_id)
-        if snapshot is not None:
-            candidates.append(snapshot.summary)
+        self._mark_snapshot_loss(task_id, attempt)
+        candidates = self._loss_candidates(task_id, attempt, summaries)
         summary = max(candidates, key=_summary_order) if candidates else None
-        if summary is None or summary.attempt < latest_event.attempt:
+        if summary is None:
             loss_marker = StageProgressSummary(
                 task_id=task_id,
-                attempt=latest_event.attempt,
+                attempt=attempt,
                 phase=StageTaskPhase.PREPARING,
                 known_loss=True,
             )
@@ -886,9 +893,7 @@ class StageEventWriter:
         affected_attempts.update((summary.task_id, summary.attempt) for summary in summaries)
         for key in affected_attempts:
             self._pending_ack.pop(key, None)
-        for task_id in {event.task_id for event in events} | {summary.task_id for summary in summaries}:
-            self._mark_snapshot_loss(task_id)
-            self._remember_incomplete(task_id)
+            self._mark_snapshot_loss(*key)
 
     def _record_cancelled_batch_loss(
         self,
@@ -902,22 +907,46 @@ class StageEventWriter:
             reason="shutdown",
         )
 
-    def _mark_snapshot_loss(self, task_id: str) -> None:
+    def _snapshot_for_attempt(self, task_id: str, attempt: int) -> StageProgressWorkerSnapshot | None:
+        tracker = self._trackers.get(task_id)
+        if tracker is not None and tracker.attempt == attempt:
+            return tracker.snapshot()
+        terminal = self._terminal.get(task_id)
+        if terminal is not None and terminal[1].summary.attempt == attempt:
+            return terminal[1]
+        return None
+
+    def _loss_candidates(
+        self, task_id: str, attempt: int, summaries: Sequence[StageProgressSummary]
+    ) -> list[StageProgressSummary]:
+        snapshot = self._snapshot_for_attempt(task_id, attempt)
+        return [
+            item
+            for item in (
+                *summaries,
+                self._summaries.get(task_id),
+                self._summary_overflow_markers.get(task_id),
+                snapshot.summary if snapshot is not None else None,
+            )
+            if item is not None and item.task_id == task_id and item.attempt == attempt
+        ]
+
+    def _mark_snapshot_loss(self, task_id: str, attempt: int) -> None:
         self._remember_incomplete(task_id)
         for summaries in (self._summaries, self._summary_overflow_markers):
             summary = summaries.get(task_id)
-            if summary is not None and not summary.known_loss:
+            if summary is not None and summary.attempt == attempt and not summary.known_loss:
                 summaries[task_id] = summary.model_copy(
                     update={
                         "known_loss": True,
                         "snapshot_revision": min(summary.snapshot_revision + 1, _MAX_POSTGRES_BIGINT),
                     }
                 )
-        for tracker in (self._trackers.get(task_id),):
-            if tracker is not None:
-                tracker.mark_loss()
+        tracker = self._trackers.get(task_id)
+        if tracker is not None and tracker.attempt == attempt:
+            tracker.mark_loss()
         terminal = self._terminal.get(task_id)
-        if terminal is not None:
+        if terminal is not None and terminal[1].summary.attempt == attempt:
             expires_at, snapshot = terminal
             if not snapshot.summary.known_loss:
                 summary = snapshot.summary.model_copy(

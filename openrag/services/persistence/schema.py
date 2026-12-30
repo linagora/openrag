@@ -442,6 +442,11 @@ jobs = Table(
     Column("cancel_reason", Text),
     # No foreign key: orphan recovery must see the original ID after deletion.
     Column("partition_id", Integer),
+    # A queue job's workspace attachment, recorded by its commit (#1645): each
+    # requested workspace id with the workspace row it named then (``pk``, null
+    # when none did) and whether this job attached the file to it (``done``).
+    # A later attempt finishes what isn't done, against the same rows.
+    Column("workspace_attachment", JSONB),
     Column("available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("priority", SmallInteger, server_default=text("0"), nullable=False),
     Column("superseded_by", Text),
@@ -700,6 +705,32 @@ Index(
     "ix_users_lower_display_name_pattern",
     func.lower(users.c.display_name).label("display_name_lower"),
     postgresql_ops={"display_name_lower": "text_pattern_ops"},
+)
+
+
+# The hash of each admin token (``users.id = 1``) that a new ``AUTH_TOKEN``
+# replaced at a startup: the stored one, and the previous ``AUTH_TOKEN`` if a
+# regenerated token had taken its place (``last_auth_token``). A process that
+# starts later with one of these values still holds a rotated-away secret (an
+# old pod in a rolling update), so it leaves the stored token alone instead of
+# putting the old one back. See ``PgUserRepository.ensure_admin_user``.
+retired_admin_tokens = Table(
+    "retired_admin_tokens",
+    metadata,
+    Column("token_hash", String(64), primary_key=True),
+    Column("retired_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+)
+
+
+# One row: the hash of the last ``AUTH_TOKEN`` a startup wrote as the admin
+# token. ``regenerate_token`` replaces ``users.token`` and leaves this alone, so
+# the next rotation still knows which ``AUTH_TOKEN`` old processes hold.
+last_auth_token = Table(
+    "last_auth_token",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=False),
+    Column("token_hash", String(64), nullable=False),
+    CheckConstraint("id = 1", name="ck_last_auth_token_one_row"),
 )
 
 

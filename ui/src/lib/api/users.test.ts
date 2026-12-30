@@ -1,21 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./client";
-import { listPartitionMembers, listPartitions } from "./partitions";
+import { listPartitionMembers, listPartitionsIncludingNonMember } from "./partitions";
 import { listUserMemberships } from "./users";
 
 vi.mock("./partitions", () => ({
-  listPartitions: vi.fn(),
+  listPartitionsIncludingNonMember: vi.fn(),
   listPartitionMembers: vi.fn(),
 }));
 
-const listPartitionsMock = vi.mocked(listPartitions);
+const listPartitionsIncludingNonMemberMock = vi.mocked(listPartitionsIncludingNonMember);
 const listPartitionMembersMock = vi.mocked(listPartitionMembers);
 
 describe("listUserMemberships", () => {
   beforeEach(() => vi.clearAllMocks());
 
   it("marks forbidden partitions unavailable but treats removed partitions as absent", async () => {
-    listPartitionsMock.mockResolvedValue({
+    listPartitionsIncludingNonMemberMock.mockResolvedValue({
       partitions: [{ name: "visible" }, { name: "restricted" }, { name: "removed" }] as never,
     });
     listPartitionMembersMock.mockImplementation(async (name) => {
@@ -31,7 +31,7 @@ describe("listUserMemberships", () => {
   });
 
   it("propagates network and server failures instead of silently omitting memberships", async () => {
-    listPartitionsMock.mockResolvedValue({ partitions: [{ name: "visible" }] as never });
+    listPartitionsIncludingNonMemberMock.mockResolvedValue({ partitions: [{ name: "visible" }] as never });
     listPartitionMembersMock.mockRejectedValue(new ApiError(503, { detail: "Unavailable" }));
 
     await expect(listUserMemberships(7)).rejects.toMatchObject({ status: 503 });

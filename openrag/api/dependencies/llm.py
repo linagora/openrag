@@ -31,11 +31,8 @@ async def get_partition_name(
             detail=f"Access to model `{model_name}` is forbidden for the current user",
         )
     if partition == "all" and not (is_admin and SUPER_ADMIN_MODE):
-        if not user_partitions:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No accessible partitions",
-            )
+        # Empty for a user with no partition: the search then finds nothing, and the
+        # LLM is told so. Never "all" or None: that is every partition, or no search.
         return user_partitions
     return [partition]
 

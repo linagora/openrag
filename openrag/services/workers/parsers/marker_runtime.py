@@ -12,7 +12,9 @@ from __future__ import annotations
 import gc
 import math
 import os
+import re
 import threading
+from collections import deque
 from typing import Any
 
 import pypdfium2
@@ -71,6 +73,146 @@ def join_chunks(results: list[tuple[str, dict]]) -> tuple[str, dict]:
         all_markdown.append(markdown)
         all_images.update(images)
     return "\n\n".join(all_markdown), all_images
+
+
+#: Pillow keeps a pixel in at most 4 bytes, whatever its mode and bands.
+_MAX_BYTES_PER_PIXEL = 4
+#: A ref Marker writes for an image it extracted: ``![](_page_{N}_{BlockType}_{id}.{ext})``.
+#: Only that grammar, so a candidate can't run into the next ``![](`` and a run of
+#: unclosed refs is scanned once, not once per ref.
+_MARKER_IMAGE_REF_RE = re.compile(r"!\[\]\((_page_\d+_[A-Za-z]+_\d+\.[A-Za-z0-9]+)\)")
+#: A line that opens a Markdown code fence: a backtick fence's info string has no backtick.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+#: A line that can close one: the fence, then only spaces or tabs.
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+def _image_size(image: object) -> int | None:
+    """Bytes an image holds, or ``None`` when that can't be told.
+
+    Its PNG length; for one passed on decoded (see ``_encode_images``), its
+    pixels at the most bytes Pillow stores one in, so it can't count for less
+    than it holds.
+    """
+    if isinstance(image, bytes):
+        return len(image)
+    size = getattr(image, "size", None)
+    if isinstance(size, tuple) and len(size) == 2 and all(isinstance(side, int) for side in size):
+        return size[0] * size[1] * _MAX_BYTES_PER_PIXEL
+    return None
+
+
+def _inline_code_spans(line: str) -> list[tuple[int, int]]:
+    """The inline code spans of *line*, as ``(start, end)``.
+
+    A span is a run of backticks, then the next run of as many; a run with no
+    such match is plain text. Each run is looked at once, so a line of many
+    unmatched runs isn't scanned again from each of them.
+    """
+    runs = [(match.start(), match.end()) for match in _BACKTICK_RUN_RE.finditer(line)]
+    later: dict[int, deque[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        later.setdefault(end - start, deque()).append(index)
+    spans = []
+    index = 0
+    while index < len(runs):
+        start, end = runs[index]
+        candidates = later[end - start]
+        while candidates and candidates[0] <= index:
+            candidates.popleft()
+        if not candidates:
+            index += 1
+            continue
+        closer = candidates.popleft()
+        spans.append((start, runs[closer][1]))
+        index = closer + 1
+    return spans
+
+
+def _strip_image_refs(markdown: str, keys: set[str]) -> str:
+    """*markdown* without Marker's refs to *keys*, except inside code (#1533).
+
+    Marker writes its refs as blocks, never in code, so a ref-shaped text in a
+    fenced block or an inline code span is the document's own and stays. The
+    scan goes line by line: a code span broken across lines isn't seen as one.
+    """
+    if not keys:
+        return markdown
+
+    def drop(match: re.Match) -> str:
+        return "" if match.group(1) in keys else match.group(0)
+
+    lines = markdown.split("\n")
+    fence = None
+    for index, line in enumerate(lines):
+        if fence is not None:
+            closing = _FENCE_CLOSE_RE.match(line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence):
+                fence = None
+            continue
+        opening = _FENCE_OPEN_RE.match(line)
+        if opening:
+            fence = opening.group(1)
+            continue
+        rebuilt = []
+        position = 0
+        for start, end in _inline_code_spans(line):
+            rebuilt.append(_MARKER_IMAGE_REF_RE.sub(drop, line[position:start]))
+            rebuilt.append(line[start:end])
+            position = end
+        rebuilt.append(_MARKER_IMAGE_REF_RE.sub(drop, line[position:]))
+        lines[index] = "".join(rebuilt)
+    return "\n".join(lines)
+
+
+class ImageBudget:
+    """The image bytes one document keeps, counted as its page ranges complete (#1533).
+
+    Every range's images otherwise wait in memory until the document's last
+    range completes. ``admit`` runs on each range's result as it completes:
+    while the images fit under ``max_mb``, the range keeps them; a range whose
+    images would go over it keeps only its markdown, without their refs, and its
+    images are released there and then. First come in completion order;
+    ``join`` still puts the markdown in page order and says how many images were
+    dropped. An image whose size can't be told is counted as over the budget.
+    ``max_mb`` 0 keeps every image.
+    """
+
+    def __init__(self, max_mb: int, file_name: str) -> None:
+        self._max_bytes = max_mb * 1024 * 1024
+        self._max_mb = max_mb
+        self._file_name = file_name
+        self.kept_bytes = 0
+        self.dropped_images = 0
+        self.dropped_bytes = 0
+
+    def admit(self, chunk: tuple[str, dict]) -> tuple[str, dict]:
+        markdown, images = chunk
+        if self._max_bytes <= 0 or not images:
+            return chunk
+        sizes = [_image_size(image) for image in images.values()]
+        size = sum(size for size in sizes if size is not None)
+        if None not in sizes and self.kept_bytes + size <= self._max_bytes:
+            self.kept_bytes += size
+            return chunk
+        self.dropped_images += len(images)
+        self.dropped_bytes += size
+        return _strip_image_refs(markdown, set(images)), {}
+
+    def join(self, chunks: list[tuple[str, dict]]) -> tuple[str, dict, int]:
+        """``join_chunks``, and how many images were dropped, logged once for the file."""
+        if self.dropped_images:
+            logger.warning(
+                "Marker images over MARKER_MAX_IMAGE_MB_PER_DOCUMENT dropped; they are not captioned",
+                file=self._file_name,
+                images_dropped=self.dropped_images,
+                bytes_dropped=self.dropped_bytes,
+                bytes_kept=self.kept_bytes,
+                budget_mb=self._max_mb,
+            )
+        markdown, images = join_chunks(chunks)
+        return markdown, images, self.dropped_images
 
 
 def _apply_parse_memory_limit(memory_limit_mb: int) -> int:
@@ -383,6 +525,7 @@ def convert_in_child(file_path, config, max_page_megapixels: float = 0):
 
 __all__ = [
     "PAGE_SEP",
+    "ImageBudget",
     "convert_in_child",
     "converter_config",
     "init_child",

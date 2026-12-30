@@ -39,6 +39,9 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     # Semaphore
     ("LLM_SEMAPHORE", "semaphore.llm_semaphore", int),
     ("VLM_SEMAPHORE", "semaphore.vlm_semaphore", int),
+    ("LLM_INDEXING_CONCURRENCY", "semaphore.llm_indexing_concurrency", int),
+    ("EMBEDDER_GLOBAL_CONCURRENCY", "semaphore.embedder_global_concurrency", int),
+    ("CONCURRENCY_LIMITER_PODS", "semaphore.limiter_pods", int),
     # Language detection
     ("LANGDETECT_MODEL", "language_detection.model", str),
     # Embedder
@@ -145,6 +148,7 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("MARKER_MAX_TASKS_PER_CHILD", "loader.marker_max_tasks_per_child", int),
     ("MARKER_PARSE_MEMORY_LIMIT_MB", "loader.marker_parse_memory_limit_mb", int),
     ("MARKER_MAX_PAGE_MEGAPIXELS", "loader.marker_max_page_megapixels", float),
+    ("MARKER_MAX_IMAGE_MB_PER_DOCUMENT", "loader.marker_max_image_mb_per_document", int),
     ("PYMUPDF_POOL_SIZE", "loader.pymupdf_pool_size", int),
     ("PYMUPDF_PARSE_MEMORY_LIMIT_MB", "loader.pymupdf_parse_memory_limit_mb", int),
     ("PYMUPDF_MAX_TASKS_PER_CHILD", "loader.pymupdf_max_tasks_per_child", int),

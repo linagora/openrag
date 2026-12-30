@@ -22,6 +22,7 @@ import hashlib
 import sys
 import traceback
 import types
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -497,3 +498,20 @@ def test_clear_chainlit_session_deletes_handoff_cookie(authenticated_client):
     assert f"Path={CHAINLIT_TOKEN_COOKIE_PATH}" in cookie
     assert "Max-Age=0" in cookie or "expires=" in cookie.lower()
     assert any(CHAINLIT_AUTH_COOKIE_NAME in c and "Max-Age=0" in c for c in cookies)
+
+
+def test_me_returns_the_session_expiry_with_its_utc_offset():
+    """Without the offset, a browser reads the stored UTC time as its own local time."""
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def bind_session(request, call_next):
+        request.state.user = {"id": 7, "email": "alice@example.com"}
+        request.state.oidc_session = {"id": 3, "session_expires_at": datetime(2026, 1, 1, 12, 0)}
+        return await call_next(request)
+
+    app.include_router(auth_router)
+
+    response = TestClient(app).get("/auth/me")
+
+    assert response.json()["session_expires_at"] == "2026-01-01T12:00:00+00:00"

@@ -9,8 +9,8 @@ indexation operations as MCP tools. All tool logic lives in
 * owns a :class:`~di.container.ServiceContainer` for the server process
   (built and initialised in the ASGI lifespan, mirroring ``api/main.py``);
 * resolves the caller from the bearer token in
-  :class:`MCPAuthContextMiddleware` and stashes the principal in
-  :mod:`api.mcp.auth_context`;
+  :class:`MCPAuthContextMiddleware`, with failures counted per address as on
+  the API, and stashes the principal in :mod:`api.mcp.auth_context`;
 * wires one ``@server.tool`` per operation, each reading the auth context
   and forwarding it explicitly to ``MCPService``.
 
@@ -20,7 +20,7 @@ and never imported here.
 
 Run it with ``uv run -m api.mcp.server`` (serves at ``http://host:port<path>``,
 defaults ``0.0.0.0:8081/mcp``; configure via the ``OPENRAG_MCP_*`` env vars).
-Requires ``RAY_ADDRESS`` pointing to the API's shared Ray cluster when using the ``ray`` indexing backend.
+With Ray indexing, set ``RAY_ADDRESS`` to join the API's cluster.
 """
 
 from __future__ import annotations
@@ -36,15 +36,16 @@ from api.mcp.auth_context import (
     reset_auth_context,
     set_auth_context,
 )
+from api.middleware.auth import AuthMiddleware
 from core.config import load_config
 from core.config.indexing_backend import check_indexing_backend, uses_ray
+from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
-from di.workers import ensure_worker_bootstrap
+from di.workers import ensure_worker_bootstrap, use_process_concurrency_limiter
 from mcp.server.fastmcp import FastMCP
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 logger = get_logger()
 
@@ -74,22 +75,18 @@ def _service():
 
 
 def _start_ray() -> None:
-    """Attach to the shared Ray cluster named by ``RAY_ADDRESS``, unless Ray is running."""
+    """Join the API's cluster without starting a second indexing runtime."""
     if ray.is_initialized():
         return
-    ray_address = os.environ.get("RAY_ADDRESS", "").strip()
-    if not ray_address or ray_address.lower() == "local":
-        raise RuntimeError(
-            "RAY_ADDRESS must point to a shared Ray cluster (cannot be unset, blank, or 'local'). "
-            "Starting an embedded Ray cluster in the MCP process creates a separate "
-            "TaskStateManager and TaskCompletionTracker against the shared Postgres "
-            "database, causing the API and MCP trackers to mark each other's "
-            "long-running indexing jobs FAILED and release each other's file-quota "
-            "slots. Set RAY_ADDRESS (for example, ray://<head-host>:10001) to attach "
-            "to the same Ray cluster as the API."
+    address = os.environ.get("RAY_ADDRESS", "").strip()
+    if not address or address.lower() == "local":
+        raise ConfigError(
+            "Set RAY_ADDRESS to the API's Ray cluster (for example ray://<head-host>:10001, "
+            "or auto inside the running API container). The MCP server cannot start a separate "
+            "local cluster. Omit RAY_ADDRESS only if the whole deployment uses INDEXING_BACKEND=queue.",
+            code="MCP_RAY_ADDRESS_REQUIRED",
         )
-    # Attach to the shared Ray cluster; the head node owns the dashboard.
-    ray.init(address=ray_address, ignore_reinit_error=True)
+    ray.init(address=address, ignore_reinit_error=True)
 
 
 async def _startup() -> None:
@@ -100,6 +97,7 @@ async def _startup() -> None:
         ensure_worker_bootstrap(config)
     else:
         logger.info("MCP server: the indexing backend is queue, Ray is not started")
+        use_process_concurrency_limiter(config)
     container = ServiceContainer(config)
     try:
         await container.initialize()
@@ -125,19 +123,24 @@ async def _shutdown() -> None:
 # ---------------------------------------------------------------------------
 
 
-class MCPAuthContextMiddleware(BaseHTTPMiddleware):
+class MCPAuthContextMiddleware(AuthMiddleware):
     """Resolve the bearer-token principal and set the MCP auth context.
 
     Mirrors the token-mode contract of ``api.middleware.AuthMiddleware``:
     when ``AUTH_TOKEN`` is unset and ``ALLOW_NO_AUTH=true`` the server runs in
     dev mode and every call acts as admin user 1; otherwise a valid
-    ``Authorization: Bearer`` is required. Allowed partitions follow
+    ``Authorization: Bearer`` (a user token, in either mode) is required, and
+    is checked as the API checks one: failures count per address, and past
+    ``RATE_LIMIT_AUTH_FAILURE`` it is locked out, in a count of the MCP
+    server's own. Allowed partitions follow
     ``current_user_or_admin_partitions_list`` (``["all"]`` for admins under
     ``SUPER_ADMIN_MODE``).
     """
 
-    async def _resolve_principal(self, request: Request) -> tuple[int | None, bool, list[str] | None]:
-        auth_service = _require_container().auth_service
+    def __init__(self, app) -> None:
+        super().__init__(app, get_auth_service=lambda _request: _require_container().auth_service)
+
+    async def _resolve_principal(self, request: Request) -> tuple[int | None, bool, list[str] | None] | Response:
         auth_mode = os.getenv("AUTH_MODE", "token").strip().lower()
         auth_token = os.getenv("AUTH_TOKEN")
 
@@ -152,17 +155,26 @@ class MCPAuthContextMiddleware(BaseHTTPMiddleware):
                 "ALLOW_NO_AUTH=true and AUTH_TOKEN is unset: MCP authentication is DISABLED — "
                 "every request is treated as admin user 1. Never use this in production."
             )
+            auth_service = _require_container().auth_service
             user = await auth_service.get_user_for_request(1)
+            if not user:
+                raise PermissionError("Unauthenticated")
         else:
             header = request.headers.get("authorization", "")
             token = header.split(" ", 1)[1] if header.lower().startswith("bearer ") else None
-            if not token:
-                raise PermissionError("Missing token")
-            user = await auth_service.get_user_by_token_for_request(token)
-            if not user:
-                raise PermissionError("Invalid token")
-        if not user:
-            raise PermissionError("Unauthenticated")
+            # A bearer is a user token here, whatever AUTH_MODE: no session.
+            result = await self._authenticate_request(
+                request,
+                path=request.scope["path"],
+                auth_mode="token",
+                oidc_gated=False,
+                enc_key="",
+                token=token or None,
+                cookie_token=None,
+            )
+            if isinstance(result, Response):
+                return result
+            user, _session, auth_service = result
 
         super_admin_mode = os.getenv("SUPER_ADMIN_MODE", "false").lower() == "true"
         admin = bool(user.get("is_admin"))
@@ -175,14 +187,17 @@ class MCPAuthContextMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         try:
-            user_id, admin, allowed = await self._resolve_principal(request)
+            principal = await self._resolve_principal(request)
         except PermissionError as exc:
             return JSONResponse(status_code=403, content={"detail": str(exc)})
         except Exception:  # pragma: no cover - defensive
             # Don't leak internal exception detail to the client.
             logger.exception("MCP authentication error")
             return JSONResponse(status_code=500, content={"detail": "Internal authentication error"})
+        if isinstance(principal, Response):
+            return principal
 
+        user_id, admin, allowed = principal
         tokens = set_auth_context(user_id=user_id, is_admin=admin, allowed_partitions=allowed)
         try:
             return await call_next(request)
@@ -480,7 +495,17 @@ def create_mcp_http_app():
 def main():
     import uvicorn
 
-    uvicorn.run(create_mcp_http_app(), host=mcp_config.host, port=mcp_config.port)
+    # Failed authentication is counted per client address: behind a proxy,
+    # trust its X-Forwarded-For as the API does, or every client counts as it.
+    # A blank value, as an env file can leave it, means loopback too: uvicorn
+    # would trust no proxy at all, and the entrypoint only restores it for the API.
+    uvicorn.run(
+        create_mcp_http_app(),
+        host=mcp_config.host,
+        port=mcp_config.port,
+        proxy_headers=True,
+        forwarded_allow_ips=os.environ.get("UVICORN_FORWARDED_ALLOW_IPS") or "127.0.0.1",
+    )
 
 
 if __name__ == "__main__":

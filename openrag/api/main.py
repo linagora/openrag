@@ -69,7 +69,7 @@ from core.utils.banner import print_startup_banner
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.providers import get_container, set_container
-from di.workers import ensure_worker_bootstrap
+from di.workers import ensure_worker_bootstrap, use_process_concurrency_limiter
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -221,6 +221,7 @@ async def lifespan(app: FastAPI):
         logger.info("Startup: worker bootstrap initialized")
     else:
         logger.info("Startup: the indexing backend is queue, Ray is not started")
+        use_process_concurrency_limiter(settings)
 
     container: ServiceContainer | None
     try:

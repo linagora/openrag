@@ -89,8 +89,11 @@ describe("usePermissions — admin bypass is gated on SUPER_ADMIN_MODE", () => {
     expect(p.superAdmin).toBe(false);
     expect(p.canRead(null)).toBe(false);
     expect(p.canWrite(null)).toBe(false);
-    expect(p.canManageMembers(null)).toBe(false);
     expect(p.canConfigurePartition(null)).toBe(false);
+  });
+
+  it("a plain admin (mode off) still manages any partition's members", () => {
+    expect(perms(true, false).canManageMembers(null)).toBe(true);
   });
 
   it("a super-admin (mode on) bypasses every partition-role check", () => {

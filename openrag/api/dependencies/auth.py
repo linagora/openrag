@@ -179,6 +179,41 @@ async def require_partition_owner(
     return user
 
 
+async def require_partition_member_manager(
+    partition=Depends(request_partition),
+    user=Depends(current_user),
+    user_partitions=Depends(current_user_partitions),
+    auth_service=Depends(get_auth_service),
+    partition_service=Depends(get_partition_service),
+):
+    """The partition's owner, or an admin even without a membership (#287).
+
+    Anyone else gets what ``require_partition_owner`` answers them.
+    """
+    validate_partition_name(partition)
+    allowed = auth_service.authorize(
+        user=user,
+        action="partition:manage_members",
+        resource={"partition": partition, "user_partitions": user_partitions},
+    )
+    if not allowed or is_reserved_partition_name(partition):
+        await ensure_partition_role(
+            partition,
+            user,
+            user_partitions,
+            "owner",
+            auth_service=auth_service,
+            partition_service=partition_service,
+        )
+        return user
+    if not await partition_service.partition_exists(partition):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Partition '{partition}' not found",
+        )
+    return user
+
+
 async def require_partitions_viewer(
     partitions=Depends(request_partitions),
     user=Depends(current_user),

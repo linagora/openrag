@@ -28,6 +28,21 @@ async def test_reconciliation_lookup_and_pages(postgres_store):
     assert await repo.list_indexed_documents("a", before=before, after="a2", limit=1) == []
 
 
+async def test_indexed_versions_pair_the_stamp_with_the_chunk_count(postgres_store):
+    partition = await _seed_partition(postgres_store, "versions")
+    repo = postgres_store.document_repo
+    stamp = datetime(2026, 12, 16, 9, 30, 12, 345678, tzinfo=UTC)
+    for file_id, count in (("counted", 3), ("uncounted", None)):
+        assert await repo.add_file_to_partition(
+            file_id=file_id, partition=partition, file_metadata={}, indexed_at=stamp, chunk_count=count
+        )
+
+    versions = await repo.get_indexed_versions([(partition, f) for f in ("counted", "uncounted", "absent")])
+
+    assert versions == {(partition, "counted"): (stamp, 3), (partition, "uncounted"): (stamp, None)}
+    assert await repo.get_indexed_versions([]) == {}
+
+
 async def _seed_partition(store: PostgresStore, name: str = "p") -> str:
     """``files`` has an FK to ``partitions``; the partition row must exist first."""
     await store.partition_repo.create_partition(name)
@@ -439,3 +454,18 @@ async def test_a_content_hash_another_file_holds_still_raises(postgres_store):
         await repo.add_file_to_partition(file_id="f2", partition=partition, file_metadata={}, content_sha256=sha)
 
     assert raised.value.constraint_name == "uix_files_partition_content_sha256"
+
+
+async def test_a_commits_indexed_at_reads_back_exactly_as_written(postgres_store):
+    """#1638: a Ray task whose catalog write raised tells a commit apart by reading the row's ``indexed_at`` back and
+    comparing it with its own. That only works if the value comes back exactly, microseconds and time zone included,
+    after an insert and after a replace."""
+    partition = await _seed_partition(postgres_store, "stamps")
+    repo = postgres_store.document_repo
+    inserted = datetime(2026, 12, 16, 9, 30, 12, 345678, tzinfo=UTC)
+    assert await repo.add_file_to_partition(file_id="f1", partition=partition, file_metadata={}, indexed_at=inserted)
+    assert await repo.get_indexed_documents([(partition, "f1")]) == {(partition, "f1"): inserted}
+
+    replaced = inserted + timedelta(microseconds=1)
+    assert await repo.update_file_in_partition("f1", partition, file_metadata={}, indexed_at=replaced)
+    assert await repo.get_indexed_documents([(partition, "f1")]) == {(partition, "f1"): replaced}
