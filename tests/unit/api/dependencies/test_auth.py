@@ -1,6 +1,7 @@
 import pytest
 from api.dependencies.auth import (
     ensure_partition_role,
+    require_partition_member_manager,
     require_partitions_viewer,
     require_task_owner,
 )
@@ -427,5 +428,106 @@ async def test_super_admin_cannot_change_a_reserved_partition(monkeypatch, parti
             required_role=role,
             auth_service=FakeAuthService,
             partition_service=FakePartitionService(existing={"all"}),
+        )
+    assert exc.value.status_code == 403
+
+
+# --- #287: an admin manages a partition's members without being one ---
+
+
+@pytest.mark.parametrize("super_admin_mode", [False, True])
+@pytest.mark.asyncio
+async def test_admin_manages_members_of_a_partition_they_are_not_in(monkeypatch, super_admin_mode):
+    monkeypatch.setattr("api.dependencies.auth.SUPER_ADMIN_MODE", super_admin_mode)
+    admin = {"id": 1, "is_admin": True}
+    assert (
+        await require_partition_member_manager(
+            partition="legal",
+            user=admin,
+            user_partitions=[],
+            auth_service=AuthService,
+            partition_service=FakePartitionService(existing={"legal"}),
+        )
+        is admin
+    )
+
+
+@pytest.mark.asyncio
+async def test_member_manager_404s_on_a_missing_partition_for_an_admin(monkeypatch):
+    monkeypatch.setattr("api.dependencies.auth.SUPER_ADMIN_MODE", False)
+    with pytest.raises(HTTPException) as exc:
+        await require_partition_member_manager(
+            partition="nowhere",
+            user={"id": 1, "is_admin": True},
+            user_partitions=[],
+            auth_service=AuthService,
+            partition_service=FakePartitionService(existing=set()),
+        )
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.parametrize("super_admin_mode", [False, True])
+@pytest.mark.asyncio
+async def test_member_manager_refuses_a_reserved_name_even_to_an_admin(monkeypatch, super_admin_mode):
+    monkeypatch.setattr("api.dependencies.auth.SUPER_ADMIN_MODE", super_admin_mode)
+    with pytest.raises(HTTPException) as exc:
+        await require_partition_member_manager(
+            partition="all",
+            user={"id": 1, "is_admin": True},
+            user_partitions=[],
+            auth_service=AuthService,
+            partition_service=FakePartitionService(existing={"all"}),
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_member_manager_allows_the_owner():
+    user = {"id": 7, "is_admin": False}
+    assert (
+        await require_partition_member_manager(
+            partition="legal",
+            user=user,
+            user_partitions=[{"partition": "legal", "role": "owner"}],
+            auth_service=AuthService,
+            partition_service=FakePartitionService(existing={"legal"}),
+        )
+        is user
+    )
+
+
+@pytest.mark.parametrize(
+    ("user_partitions", "existing", "status_code"),
+    [
+        ([{"partition": "legal", "role": "editor"}], {"legal"}, 403),
+        ([], {"legal"}, 403),
+        ([], set(), 404),
+    ],
+)
+@pytest.mark.asyncio
+async def test_member_manager_refuses_anyone_else_like_the_owner_check(user_partitions, existing, status_code):
+    with pytest.raises(HTTPException) as exc:
+        await require_partition_member_manager(
+            partition="legal",
+            user={"id": 7, "is_admin": False},
+            user_partitions=user_partitions,
+            auth_service=AuthService,
+            partition_service=FakePartitionService(existing=existing),
+        )
+    assert exc.value.status_code == status_code
+
+
+@pytest.mark.asyncio
+async def test_an_admin_who_manages_members_still_cannot_read_the_partition(monkeypatch):
+    """Managing members opens nothing else: reading still takes a membership."""
+    monkeypatch.setattr("api.dependencies.auth.SUPER_ADMIN_MODE", False)
+    with pytest.raises(HTTPException) as exc:
+        await ensure_partition_role(
+            "legal",
+            {"id": 1, "is_admin": True},
+            [],
+            "viewer",
+            auth_service=AuthService,
+            partition_service=FakePartitionService(existing={"legal"}),
         )
     assert exc.value.status_code == 403

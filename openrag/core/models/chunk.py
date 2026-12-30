@@ -3,10 +3,33 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from core.models.catalog import INDEXING_TASK_ID_METADATA_KEY
+from pydantic import BaseModel, Field, PrivateAttr
+
+
+def chunk_generation(row: dict[str, Any]) -> datetime | None:
+    """Only task-marked writes reliably share the catalog timestamp.
+
+    Older files may have a backfilled catalog time or a copied source time.
+    """
+    dynamic = row.get("$meta")
+    dynamic = dynamic if isinstance(dynamic, dict) else {}
+    if not row.get(INDEXING_TASK_ID_METADATA_KEY, dynamic.get(INDEXING_TASK_ID_METADATA_KEY)):
+        return None
+    return parse_indexed_at(row.get("indexed_at", dynamic.get("indexed_at")))
+
+
+def parse_indexed_at(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, datetime) and value.tzinfo is not None else None
 
 
 class ChunkType(str, Enum):
@@ -38,6 +61,8 @@ def _coerce_chunk_type(value: Any) -> ChunkType:
 
 class Chunk(BaseModel):
     """A chunk of text extracted from a document, optionally embedded."""
+
+    _generation: datetime | None = PrivateAttr(default=None)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     document_id: str = ""

@@ -216,6 +216,64 @@ INFERENCE_OUTCOME_VALUES: tuple[str, ...] = ("success", "error", "timeout", "cir
 #: Token direction.
 TOKEN_KIND_VALUES: tuple[str, ...] = ("prompt", "completion")
 
+#: The operation that met a busy file (#1430): an upload or replace, a delete,
+#: a metadata update, or a copy (into the file, or of it).
+FILE_OPERATION_VALUES: tuple[str, ...] = ("index", "delete", "metadata", "copy")
+
+#: What held the file: ``FileFenceKind``'s values, one per operation that takes a fence,
+#: and ``copy`` for a copy into the file, which holds it as an ``index`` fence.
+FILE_FENCE_HOLDER_KIND_VALUES: tuple[str, ...] = ("index", "delete", "metadata", "copy")
+
+#: The store that holds uploaded files: ``fs`` (``data_dir``) or ``s3``.
+OBJECT_STORE_VALUES: tuple[str, ...] = ("fs", "s3")
+
+#: The ``ObjectStore`` port's methods that reach the store.
+OBJECT_STORE_METHOD_VALUES: tuple[str, ...] = (
+    "put_stream",
+    "open_stream",
+    "local_copy",
+    "stat",
+    "exists",
+    "delete",
+    "delete_many",
+    "copy",
+    "presign_get",
+    "list_objects",
+)
+
+#: ``aborted``: the caller's stream raised (a client that went away, the size
+#: cap), not the store. ``invalid``: a key, range or argument the port refuses.
+#: ``unavailable``: an outage the call may get through once it is over.
+OBJECT_STORE_OUTCOME_VALUES: tuple[str, ...] = (
+    "success",
+    "not_found",
+    "invalid",
+    "aborted",
+    "unavailable",
+    "error",
+    "cancelled",
+)
+
+#: ``in``: written to the store; ``out``: read from it.
+OBJECT_STORE_DIRECTION_VALUES: tuple[str, ...] = ("in", "out")
+
+OBJECT_STORE_DURATION_BUCKETS: tuple[float, ...] = (
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+    30.0,
+    60.0,
+    120.0,
+)
+
 
 # ---------------------------------------------------------------------------
 # Tier 1 — produced in Ray workers (exported via ray.util.metrics)
@@ -330,6 +388,119 @@ INGEST_TASKS = MetricSpec(
 )
 
 
+#: The queue's lanes, one series each. Bounded by the code (``QUEUE_LANES``),
+#: never by configuration or traffic.
+JOBS_QUEUED = MetricSpec(
+    name="openrag_jobs_queued",
+    description="Indexing jobs waiting in the queue, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: What KEDA scales a lane's workers on, and what the backlog alert reads. Age
+#: reacts to a lane that has stopped draining, depth to a burst. Zero when no job
+#: of the lane is waiting for a worker (a job in its retry delay, a cancelled one,
+#: one of a deleted partition and a replace behind another job's fence are not).
+#: Counted from ``available_at``: a replace released from a fence counts that wait.
+JOBS_OLDEST_QUEUED_SECONDS = MetricSpec(
+    name="openrag_jobs_oldest_queued_seconds",
+    description="Seconds since available_at of the oldest job of a lane a worker could claim now",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: Sampled with the two above, from the same table. An expired lease is taken
+#: back by the next sweeper round, within seconds, so this stays near zero; it
+#: grows when no process sweeps.
+JOBS_EXPIRED_LEASES = MetricSpec(
+    name="openrag_jobs_expired_leases",
+    description="Running jobs whose lease expired and that no sweeper round has taken back yet, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: A worker renews its leases every 30 s and one lasts 90 s: a lag above 30 s is
+#: a missed heartbeat, and one near 90 s a worker about to lose its jobs. Zero when the lane runs nothing.
+JOB_HEARTBEAT_LAG_SECONDS = MetricSpec(
+    name="openrag_job_heartbeat_lag_seconds",
+    description="Longest time since the last heartbeat of a running job, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: A job waiting for a service that is down is retried for a day before it
+#: fails, so the outage has to be told by these, not by failures.
+JOBS_WAITING_DEPENDENCY = MetricSpec(
+    name="openrag_jobs_waiting_dependency",
+    description="Queued jobs whose last run found a service they need unavailable, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS = MetricSpec(
+    name="openrag_jobs_oldest_waiting_dependency_seconds",
+    description="Longest time between the first and the last try of a queued job that found a service unavailable, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: A committed job is retried with no limit and never failed, so a step after
+#: the commit that never succeeds shows up here and nowhere else.
+JOBS_COMMITTED_UNFINISHED = MetricSpec(
+    name="openrag_jobs_committed_unfinished",
+    description="Jobs whose file is in the catalog but that have not completed yet, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS = MetricSpec(
+    name="openrag_jobs_oldest_committed_unfinished_seconds",
+    description="Longest time since a job that committed its file but has not completed began writing it, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+# Counted by the process whose transaction made the change, once it commits: a
+# claim by the queue worker, a replace's supersession by the API, an expired
+# lease by whichever process won the sweeper's round, API or worker. The queue
+# has no Ray process, so these have one backend.
+
+JOBS_CLAIMED_TOTAL = MetricSpec(
+    name="openrag_jobs_claimed_total",
+    description="Jobs taken from the queue by a worker, every attempt counted, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+#: A worker that died, or lost its connection for a full lease. Zero in a
+#: healthy deployment: a worker that shuts down gives its jobs back itself.
+JOBS_RECLAIMED_TOTAL = MetricSpec(
+    name="openrag_jobs_reclaimed_total",
+    description="Jobs put back in the queue by the sweeper because their lease expired, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+JOBS_POISON_TOTAL = MetricSpec(
+    name="openrag_jobs_poison_total",
+    description="Jobs failed for good after using up their attempts, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+JOBS_SUPERSEDED_TOTAL = MetricSpec(
+    name="openrag_jobs_superseded_total",
+    description="Queued jobs cancelled because a newer replace of the same file was queued",
+    kind="counter",
+    labels=(),
+)
+
+JOB_LEASE_LOST_TOTAL = MetricSpec(
+    name="openrag_job_lease_lost_total",
+    description="Runs a worker stopped because the job's lease was lost, or no longer renewed, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+
 # ---------------------------------------------------------------------------
 # Tier 1 — produced on BOTH sides
 # ---------------------------------------------------------------------------
@@ -376,6 +547,70 @@ LLM_TOKENS_TOTAL = MetricSpec(
 )
 
 
+#: Each refusal of an operation because another one held the file (#1430).
+#: Recorded where the refusal is decided, in the API process; with
+#: ``FILE_FENCES=ray`` nothing is recorded.
+FILE_FENCE_CONFLICTS_TOTAL = MetricSpec(
+    name="openrag_file_fence_conflicts_total",
+    description="Operations refused because another operation held the file, by operation and holder",
+    kind="counter",
+    labels=("file_operation", "holder_kind"),
+)
+
+#: A catalog write refused because its operation had lost the file's fence:
+#: most often an indexing task whose file was deleted meanwhile. Expected now
+#: and then; a steady rate means fences lapse (see the renewal failures).
+FILE_FENCE_COMMITS_REFUSED_TOTAL = MetricSpec(
+    name="openrag_file_fence_commits_refused_total",
+    description="Catalog writes refused because their operation no longer held the file's fence",
+    kind="counter",
+    labels=(),
+)
+
+#: A renewal that failed: a database error, retried at the next round, or a
+#: renewal that failed or didn't answer on the last round before the lease ends,
+#: which stops the operation. The lease outlasts three missed rounds, so a burst
+#: is harmless; a sustained rate means fences are about to lapse.
+FILE_FENCE_RENEWAL_FAILURES_TOTAL = MetricSpec(
+    name="openrag_file_fence_renewal_failures_total",
+    description="File fence renewals that failed, retried or ending the operation, by the kind of holder",
+    kind="counter",
+    labels=("holder_kind",),
+)
+
+
+#: The store of uploaded files (#1429): the API writes uploads and serves
+#: ``/static``, the indexing workers read uploads and delete originals.
+OBJECT_STORE_REQUESTS_TOTAL = MetricSpec(
+    name="openrag_object_store_requests_total",
+    description="Calls to the store of uploaded files, by method and outcome",
+    kind="counter",
+    labels=("store", "method", "outcome"),
+)
+
+OBJECT_STORE_REQUEST_DURATION_SECONDS = MetricSpec(
+    name="openrag_object_store_request_duration_seconds",
+    description="Latency of calls to the store of uploaded files: to open a read, to download a local copy",
+    kind="histogram",
+    labels=("store", "method", "outcome"),
+    buckets=OBJECT_STORE_DURATION_BUCKETS,
+)
+
+OBJECT_STORE_BYTES_TOTAL = MetricSpec(
+    name="openrag_object_store_bytes_total",
+    description="Bytes written to the store of uploaded files, and read from it: streamed, or the size of a local copy handed out",
+    kind="counter",
+    labels=("store", "direction"),
+)
+
+OBJECT_STORE_TEMP_BYTES = MetricSpec(
+    name="openrag_object_store_temp_bytes",
+    description="Bytes of finished local copies in this process's temporary directory",
+    kind="gauge",
+    labels=("store",),
+)
+
+
 #: Every spec declared above. The cardinality test walks this; the backends
 #: instantiate from it. A metric that is not here is not covered by either.
 ALL_SPECS: tuple[MetricSpec, ...] = (
@@ -392,15 +627,40 @@ ALL_SPECS: tuple[MetricSpec, ...] = (
     INGEST_STAGE_HISTORY_PENDING,
     INGEST_STAGE_HISTORY_INCOMPLETE,
     INGEST_TASKS,
+    JOBS_QUEUED,
+    JOBS_OLDEST_QUEUED_SECONDS,
+    JOBS_EXPIRED_LEASES,
+    JOB_HEARTBEAT_LAG_SECONDS,
+    JOBS_WAITING_DEPENDENCY,
+    JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS,
+    JOBS_COMMITTED_UNFINISHED,
+    JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS,
+    JOBS_CLAIMED_TOTAL,
+    JOBS_RECLAIMED_TOTAL,
+    JOBS_POISON_TOTAL,
+    JOBS_SUPERSEDED_TOTAL,
+    JOB_LEASE_LOST_TOTAL,
     INFERENCE_REQUESTS_TOTAL,
     INFERENCE_DURATION_SECONDS,
     LLM_TOKENS_TOTAL,
+    FILE_FENCE_CONFLICTS_TOTAL,
+    FILE_FENCE_COMMITS_REFUSED_TOTAL,
+    FILE_FENCE_RENEWAL_FAILURES_TOTAL,
+    OBJECT_STORE_REQUESTS_TOTAL,
+    OBJECT_STORE_REQUEST_DURATION_SECONDS,
+    OBJECT_STORE_BYTES_TOTAL,
+    OBJECT_STORE_TEMP_BYTES,
 )
 
 
 __all__ = [
     "ALL_SPECS",
     "CIRCUIT_BREAKER_STATE",
+    "FILE_FENCE_COMMITS_REFUSED_TOTAL",
+    "FILE_FENCE_CONFLICTS_TOTAL",
+    "FILE_FENCE_HOLDER_KIND_VALUES",
+    "FILE_FENCE_RENEWAL_FAILURES_TOTAL",
+    "FILE_OPERATION_VALUES",
     "FORBIDDEN_LABELS",
     "INFERENCE_DURATION_SECONDS",
     "INFERENCE_OPERATION_VALUES",
@@ -420,9 +680,31 @@ __all__ = [
     "INGEST_STAGE_EVENT_WRITE_BUCKETS",
     "INGEST_STAGE_HISTORY_INCOMPLETE",
     "INGEST_STAGE_HISTORY_PENDING",
+    "OBJECT_STORE_BYTES_TOTAL",
+    "OBJECT_STORE_DIRECTION_VALUES",
+    "OBJECT_STORE_DURATION_BUCKETS",
+    "OBJECT_STORE_METHOD_VALUES",
+    "OBJECT_STORE_OUTCOME_VALUES",
+    "OBJECT_STORE_REQUESTS_TOTAL",
+    "OBJECT_STORE_REQUEST_DURATION_SECONDS",
+    "OBJECT_STORE_TEMP_BYTES",
+    "OBJECT_STORE_VALUES",
     "INGEST_STATUS_VALUES",
     "INGEST_TASKS",
     "INGEST_TASK_STATE_VALUES",
+    "JOBS_CLAIMED_TOTAL",
+    "JOBS_COMMITTED_UNFINISHED",
+    "JOBS_EXPIRED_LEASES",
+    "JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS",
+    "JOBS_OLDEST_QUEUED_SECONDS",
+    "JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS",
+    "JOBS_POISON_TOTAL",
+    "JOBS_QUEUED",
+    "JOBS_RECLAIMED_TOTAL",
+    "JOBS_SUPERSEDED_TOTAL",
+    "JOBS_WAITING_DEPENDENCY",
+    "JOB_HEARTBEAT_LAG_SECONDS",
+    "JOB_LEASE_LOST_TOTAL",
     "LLM_TOKENS_TOTAL",
     "PARSER_POOL_VALUES",
     "STAGE_VALUES",

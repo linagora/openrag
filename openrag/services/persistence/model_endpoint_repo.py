@@ -51,7 +51,7 @@ _PARTITION_COLUMN_BY_TYPE = {"embedder": "embedder", "llm": "chat_llm"}
 # Endpoint-name keys embedded in ``pipeline_presets.config`` (JSONB), by the
 # preset_type that carries them — see core/config/retrieval_pipeline.py and
 # core/config/indexation_pipeline.py for the field definitions.
-_RETRIEVAL_PRESET_KEYS_BY_TYPE = {"llm": ("llm",), "reranker": ("reranker",)}
+_RETRIEVAL_PRESET_KEYS_BY_TYPE = {"reranker": ("reranker",)}
 _INDEXATION_PRESET_KEYS_BY_TYPE = {
     "llm": ("contextualization_llm", "metadata_extraction_llm", "topic_tagging_llm"),
     "vlm": ("vlm",),
@@ -104,7 +104,7 @@ _PIN_INDEXED_ALIAS_PARTITIONS_SQL = """
 # referenced through presets rather than partitions and correctly count 0.
 #
 # ``chat_llm IS NULL`` counts for the default LLM: the column is optional and
-# QueryService._resolve_llm falls through to the catalog default for a partition
+# ChatService.resolve_chat_request falls through to the catalog default for a partition
 # that sets none, so those partitions really are served by that endpoint. The
 # embedder column has no such case — it is NOT NULL, defaulting to the alias.
 _PARTITION_USAGE_COUNTS_SQL = """
@@ -315,14 +315,7 @@ class PgModelEndpointRepository(ModelEndpointRepository):
                 WHERE chat_llm IS NOT NULL AND chat_llm <> ''
             ),
             preset_references AS (
-                SELECT preset.config ->> 'llm' AS provider, 'llm'::text AS kind
-                FROM used_presets AS used
-                JOIN pipeline_presets AS preset
-                    ON preset.name = used.name
-                    AND preset.preset_type = used.preset_type
-                WHERE used.preset_type = 'retrieval'
-                UNION
-                SELECT COALESCE(NULLIF(preset.config ->> 'reranker', ''), 'default'), 'reranker'::text
+                SELECT COALESCE(NULLIF(preset.config ->> 'reranker', ''), 'default') AS provider, 'reranker'::text AS kind
                 FROM used_presets AS used
                 JOIN pipeline_presets AS preset
                     ON preset.name = used.name

@@ -20,6 +20,20 @@ class UserBase(BaseModel):
     email: str | None = Field(default=None, examples=[None])
     is_admin: bool = False
     file_quota: int | None = Field(default=None)
+    unfinished_jobs_limit: int | None = Field(
+        default=None,
+        strict=True,
+        ge=-2147483648,
+        le=2147483647,
+        description="Maximum unfinished indexing jobs across partitions. Null inherits the default. Negative disables the user limit.",
+    )
+
+    @field_validator("unfinished_jobs_limit")
+    @classmethod
+    def _nonzero_queue_limit(cls, value: int | None) -> int | None:
+        if value == 0:
+            raise ValueError("Use a positive limit, a negative value for unlimited, or null to inherit.")
+        return value
 
     @field_validator("external_user_id", mode="before")
     @classmethod
@@ -87,6 +101,7 @@ class User(BaseModel):
     is_admin: bool = False
     is_active: bool = True
     file_quota: int | None = None
+    unfinished_jobs_limit: int | None = None
     file_count: int = 0
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -131,6 +146,10 @@ class TokenPayload(BaseModel):
     exp: int = 0
 
 
+def _naive_utc_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 class OIDCSession(BaseModel):
     """An active OIDC session linking a user to IdP tokens.
 
@@ -138,6 +157,8 @@ class OIDCSession(BaseModel):
     IdP tokens (access, refresh, id) are Fernet-encrypted in DB — the auth
     service encrypts before passing them in and decrypts after reading them
     back; the repository just stores the bytes verbatim.
+
+    Timestamps are UTC without tzinfo, as the ``oidc_sessions`` columns hold them.
     """
 
     id: int = 0
@@ -148,8 +169,8 @@ class OIDCSession(BaseModel):
     id_token_encrypted: bytes | None = None
     access_token_encrypted: bytes | None = None
     refresh_token_encrypted: bytes | None = None
-    access_token_expires_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    session_expires_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    access_token_expires_at: datetime = Field(default_factory=_naive_utc_now)
+    session_expires_at: datetime = Field(default_factory=_naive_utc_now)
+    created_at: datetime = Field(default_factory=_naive_utc_now)
     last_refresh_at: datetime | None = None
     revoked_at: datetime | None = None

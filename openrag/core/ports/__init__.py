@@ -1,8 +1,9 @@
-"""Port interfaces — repository ABCs, the CatalogStore aggregate root and the ObjectStore."""
+"""Port interfaces — repository ABCs, the CatalogStore aggregate root, the ObjectStore and the ConcurrencyLimiter."""
 
 from .audit_log_repo import AuditLogRepository
 from .catalog_store import CatalogStore
 from .chunk_repo import ChunkRepository
+from .concurrency_limiter import ConcurrencyLimiter
 from .conversation_repo import ConversationRepository
 from .document_repo import DocumentRepository
 from .entity_repo import EntityRepository
@@ -23,6 +24,7 @@ __all__ = [
     "AuditLogRepository",
     "CatalogStore",
     "ChunkRepository",
+    "ConcurrencyLimiter",
     "ConversationRepository",
     "DocumentRepository",
     "EntityRepository",

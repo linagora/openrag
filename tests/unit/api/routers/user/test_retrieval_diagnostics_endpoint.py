@@ -1,14 +1,14 @@
 import threading
 from types import SimpleNamespace
 
-import api.routers.user.chat as chat_router
+import api.dependencies.token_budget as token_budget
 import api.routers.user.search as search_module
 import pytest
 from api.dependencies.auth import require_partition_viewer
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.error_handlers import register_error_handlers
 from api.routers.user.search import router as search_router
-from di.providers import get_config, get_query_service
+from di.providers import get_chat_service, get_config
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -20,7 +20,7 @@ class _AllowDiagnostics:
 
 @pytest.fixture(autouse=True)
 def _deterministic_token_counter(monkeypatch):
-    monkeypatch.setattr(chat_router, "get_num_tokens", lambda: lambda text: len(text.split()))
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: lambda text: len(text.split()))
 
 
 def _config(max_context_tokens=4096):
@@ -38,7 +38,7 @@ def _config(max_context_tokens=4096):
 
 
 def _client(*, max_context_tokens=4096, user=None):
-    class _QueryService:
+    class _ChatService:
         def __init__(self):
             self.calls = []
             self.events = []
@@ -65,7 +65,7 @@ def _client(*, max_context_tokens=4096, user=None):
                 "errors": [],
             }
 
-    service = _QueryService()
+    service = _ChatService()
     app = FastAPI()
     register_error_handlers(app)
     app.include_router(search_router, prefix="/search")
@@ -73,7 +73,7 @@ def _client(*, max_context_tokens=4096, user=None):
     app.dependency_overrides[require_partition_viewer] = lambda: viewer
     if viewer["is_admin"]:
         app.dependency_overrides[get_retrieval_diagnostics_guard] = lambda: _AllowDiagnostics()
-    app.dependency_overrides[get_query_service] = lambda: service
+    app.dependency_overrides[get_chat_service] = lambda: service
     app.dependency_overrides[get_config] = lambda: _config(max_context_tokens)
     return TestClient(app), service
 
@@ -112,7 +112,7 @@ def test_endpoint_counts_tokens_off_the_event_loop(monkeypatch):
         return len(text.split())
 
     service.refresh_partition_configs = recording_refresh
-    monkeypatch.setattr(chat_router, "get_num_tokens", lambda: counter)
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: counter)
 
     response = client.post(
         "/search/partition/legal/diagnostics",
@@ -192,7 +192,7 @@ def test_endpoint_rejects_unavailable_token_counting(monkeypatch, failure_stage)
         raise RuntimeError("secret tokenizer details")
 
     monkeypatch.setattr(
-        chat_router, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
+        token_budget, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
     )
     client, service = _client()
 

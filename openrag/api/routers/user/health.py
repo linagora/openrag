@@ -6,7 +6,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 router = APIRouter()
-_CORE_READINESS_CHECKS = frozenset({"postgres", "milvus", "ray"})
+#: ``ray`` with INDEXING_BACKEND=ray, ``queue`` (the jobs table) with ``queue``:
+#: each backend registers the one it runs on.
+_CORE_READINESS_CHECKS = frozenset({"postgres", "milvus", "ray", "queue"})
 #: With READINESS_REQUIRE_EMBEDDER=true the default embedder gates readiness
 #: too: without it uploads fail and retrieval returns nothing or the wrong
 #: vectors (#1099). Off by default, since every replica shares the embedder:

@@ -1,6 +1,7 @@
 import pytest
 from core.indexing.parsers.document_parser import DocumentParser
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
+from core.utils.exceptions import ParseTimeoutError
 from services.workers.stages.parse import parse_stage
 
 
@@ -78,7 +79,8 @@ async def test_parse_stage_times_out_a_wedged_parse_and_reports_the_file():
     document = Document(id="doc-1", filename="wedged.pdf", content_type=DocumentType.TEXT, text="x")
     row = {"document": document, "token": "secret"}
 
-    with pytest.raises(TimeoutError, match=r"parse timed out after 0.05s for 'wedged.pdf'"):
+    # Its own class, so classify_failure calls it parse_timeout (#1536); still a TimeoutError.
+    with pytest.raises(ParseTimeoutError, match=r"parse timed out after 0.05s for 'wedged.pdf'"):
         await parse_stage(row, _WedgedParser(), timeout=0.05)
 
     assert row["stage"] == "parse_failed"
@@ -125,4 +127,5 @@ async def test_parse_stage_keeps_a_parser_timeout_that_fired_before_its_bound():
         await parse_stage(row, FakeParser(error=error), timeout=3600)
 
     assert raised.value is error
+    assert not isinstance(raised.value, ParseTimeoutError)
     assert row["error"] == str(error)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,7 +13,7 @@ _IDX_CONFIG = {
     "chunking": {"name": "recursive_splitter", "chunk_size": 512, "chunk_overlap_rate": 0.2},
     "parsing_strategy": "marker",
 }
-_RET_CONFIG = {"type": "single", "top_k": 50, "top_n": 10}
+_RET_CONFIG = {"top_k": 50, "top_n": 10}
 
 
 def _full_row(partition: str, **overrides) -> dict:
@@ -554,6 +555,48 @@ async def test_an_embedder_change_waits_for_a_copy_in_flight():
         await svc.update_partition("p1", embedder="bge-m3")
 
     assert exc.value.code == "INDEXING_IN_PROGRESS"
+    assert repo._store["p1"]["embedder"] == "default"
+
+
+@pytest.mark.asyncio
+async def test_a_partition_with_files_is_refused_without_asking_for_work_in_progress():
+    """Under Ray that is an actor call of up to 60 s, made while the partition's lock is held (review of #1721)."""
+    from core.utils.exceptions import ConflictError
+
+    repo = _FakePartitionRepo(rows=[_full_row("p1")])
+    repo._counts["p1"] = 1
+    svc = _make_service(repo, settings=_settings(embedders=("default", "bge-m3")))
+    svc._count_active_indexing_tasks = AsyncMock(side_effect=TimeoutError("actor restarting"))
+
+    with pytest.raises(ConflictError) as exc:
+        await svc.update_partition("p1", embedder="bge-m3")
+
+    assert exc.value.code == "PARTITION_HAS_INDEXED_FILES"
+    svc._count_active_indexing_tasks.assert_not_awaited()
+
+
+@pytest.mark.parametrize("work", ["upload", "copy"])
+@pytest.mark.asyncio
+async def test_an_embedder_change_sees_the_file_of_work_that_ends_during_its_checks(work):
+    """It writes its file row, then stops counting as in progress: the files must be counted after it (#1686 review)."""
+    from core.utils.exceptions import ConflictError
+
+    repo = _FakePartitionRepo(rows=[_full_row("p1")])
+    svc = _make_service(repo, settings=_settings(embedders=("default", "bge-m3")))
+
+    async def ends_now(*_args, **_kwargs):
+        repo._counts["p1"] = 1
+        return 0
+
+    if work == "upload":
+        svc._count_active_indexing_tasks = ends_now
+    else:
+        repo.copy_in_progress = ends_now
+
+    with pytest.raises(ConflictError) as exc:
+        await svc.update_partition("p1", embedder="bge-m3")
+
+    assert exc.value.code == "PARTITION_HAS_INDEXED_FILES"
     assert repo._store["p1"]["embedder"] == "default"
 
 

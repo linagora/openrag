@@ -1,5 +1,6 @@
-"""The pooled loaders must create their Ray pool lazily via
-``get_or_create_actor`` rather than assuming bootstrap already created it.
+"""The pooled loaders, and the Ray conversions behind the PDF loaders, must
+create their Ray pool lazily via ``get_or_create_actor`` rather than assuming
+bootstrap already created it.
 
 Bootstrap no longer pre-warms any parser pool, and a per-preset
 ``parsing_strategy`` can select any backend at runtime (#569). A get-only
@@ -14,20 +15,21 @@ import weakref
 
 import pytest
 from core.models.document import Document, DocumentType
+from services.workers.parsers.pooled_input import pool_actor_name
 
 _POOL_LOADERS = pytest.mark.parametrize(
     ("module_name", "loader_name", "pool_name", "pool_attr"),
     [
-        ("services.workers.parsers.docling_workers", "DoclingLoader", "DoclingPool", "DoclingPool"),
-        ("services.workers.parsers.marker_workers", "MarkerLoader", "MarkerPool", "MarkerPool"),
+        ("services.workers.parsers.docling_workers", "RayDoclingConversion", "DoclingPool", "DoclingPool"),
+        ("services.workers.parsers.marker_workers", "RayMarkerConversion", "MarkerPool", "MarkerPool"),
         ("services.workers.parsers.whisper_workers", "LocalWhisperLoader", "WhisperPool", "WhisperPool"),
     ],
 )
 
 # How each loader hands one file to its pool.
 _DISPATCH = {
-    "DoclingLoader": lambda loader: loader._dispatch("/tmp/doc.pdf"),
-    "MarkerLoader": lambda loader: loader._convert_pdf("/tmp/doc.pdf"),
+    "RayDoclingConversion": lambda conversion: conversion.convert("/tmp/doc.pdf"),
+    "RayMarkerConversion": lambda conversion: conversion.convert("/tmp/doc.pdf"),
     "LocalWhisperLoader": lambda loader: loader.parse(
         Document(filename="a.wav", content_type=DocumentType.AUDIO, raw_bytes=b"wav")
     ),
@@ -50,7 +52,7 @@ class _ActorMethod:
     def __init__(self, handle: _ActorHandle):
         self._handle = weakref.ref(handle)
 
-    def remote(self, *args):
+    def remote(self, *args, **kwargs):
         handle = self._handle()
         if handle is None:
             raise RuntimeError("Lost reference to actor.")
@@ -82,7 +84,7 @@ def test_pool_loader_lazily_creates_its_pool(monkeypatch, module_name, loader_na
     loader = Loader()
 
     assert loader._pool() == "pool-handle"
-    assert calls == [(pool_name, PoolCls, {"lifetime": "detached"})]
+    assert calls == [(pool_actor_name(pool_name), PoolCls, {"lifetime": "detached"})]
 
 
 @_POOL_LOADERS
@@ -117,4 +119,7 @@ async def test_pool_loader_follows_a_restarted_pool(monkeypatch, module_name, lo
         result = await dispatch(loader)
         if loader_name == "LocalWhisperLoader":
             result = result.text_blocks[0].text
+        if loader_name == "RayDoclingConversion":
+            # The pool converts the file in one piece: one chunk.
+            (result,) = result
         assert result == expected

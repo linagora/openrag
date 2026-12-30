@@ -23,7 +23,9 @@ Attachment dispatch contract:
 - Unknown non-image attachments include only the manifest header.
 
 Failures are tolerated: a single attachment that errors does not
-propagate; we log and continue.
+propagate; we log and continue. The exception is a PDF no loader of this
+process can read (:class:`PdfLoaderNeedsRayError`): every email with a PDF
+would lose its text without a word, so the email is refused.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from email import policy
 from email.utils import parsedate_to_datetime
 
 from ...models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from ...utils.exceptions import PdfLoaderNeedsRayError
 from ..validators import CONTENT_SNIFF_BYTES, validate_content_matches_extension, validate_ooxml_package
 from .document_parser import DocumentParser
 from .html_parser import HtmlParser
@@ -96,7 +99,9 @@ class EmlParser(DocumentParser):
         body, body_content_type, attachments = self._walk_parts_with_type(msg)
 
         body_text, body_images = await self._render_body(document, body, body_content_type)
-        attachments_text, attachment_images = await self._render_attachments(attachments)
+        attachments_text, attachment_images = await self._render_attachments(
+            attachments, extract_images=document.extract_images
+        )
         full_text = (body_text + attachments_text).strip()
         images = [*body_images, *attachment_images]
 
@@ -218,15 +223,19 @@ class EmlParser(DocumentParser):
                 content_type=DocumentType.HTML,
                 text=body,
                 metadata=dict(document.metadata),
+                extract_images=document.extract_images,
             )
         )
         rendered = "\n\n".join(block.text for block in processed.text_blocks if block.text)
         return rendered, list(processed.images)
 
-    async def _render_attachments(self, attachments: list[dict]) -> tuple[str, list[ImageBlock]]:
+    async def _render_attachments(
+        self, attachments: list[dict], *, extract_images: bool = True
+    ) -> tuple[str, list[ImageBlock]]:
         """Render the attachment-section text and collect any ImageBlocks.
 
-        Returns ``("", [])`` when there are no attachments.
+        Returns ``("", [])`` when there are no attachments. ``extract_images`` is
+        the email's own ``Document.extract_images``, handed to each attachment.
         """
         if not attachments:
             return "", []
@@ -241,13 +250,18 @@ class EmlParser(DocumentParser):
             header = (
                 f"\nAttachment: {att['filename']}\nContent-Type: {att['content_type']}\nSize: {att['size']} bytes\n"
             )
-            content, att_images = await self._render_one(att, ext, text_budget)
+            content, att_images = await self._render_one(att, ext, text_budget, extract_images=extract_images)
             rendered.append(header + content + "---\n")
             images.extend(att_images)
         return "".join(rendered), images
 
     async def _render_one(
-        self, attachment: dict, ext: str, text_budget: _AttachmentTextBudget | None = None
+        self,
+        attachment: dict,
+        ext: str,
+        text_budget: _AttachmentTextBudget | None = None,
+        *,
+        extract_images: bool = True,
     ) -> tuple[str, list[ImageBlock]]:
         """Dispatch one attachment. Returns ``(text_to_inline, image_blocks)``."""
         # An attachment's name decides how it is handled — which parser it
@@ -271,6 +285,7 @@ class EmlParser(DocumentParser):
                     raw_bytes=attachment["raw"],
                     content_type=Document.detect_content_type(attachment["filename"]),
                     metadata={"source": f"attachment:{attachment['filename']}"},
+                    extract_images=extract_images,
                 )
                 if hasattr(parser, "iter_batches"):
                     content = await asyncio.to_thread(self._render_tabular_attachment, parser, doc, text_budget)
@@ -281,6 +296,8 @@ class EmlParser(DocumentParser):
                     images = list(processed.images)
                 inline = f"Content:\n{content}\n" if content else ""
                 return inline, images
+            except PdfLoaderNeedsRayError:
+                raise
             except Exception as exc:
                 logger.warning("Attachment parser failed for %s: %s", attachment["filename"], exc)
 

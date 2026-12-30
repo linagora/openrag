@@ -1,14 +1,17 @@
 """The filesystem ObjectStore: the conformance suite, then what only the filesystem does."""
 
 import asyncio
+import errno
 import hashlib
 import os
 import threading
 from pathlib import Path
 
+import anyio
 import pytest
+from core.utils import cancellation
 from core.utils import object_keys as keys
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
 from object_store_conformance import ObjectStoreConformance, StreamFailed, failing, original, read_all
 from services.storage import fs_object_store
 from services.storage.fs_object_store import FsObjectStore
@@ -190,6 +193,91 @@ def test_a_relative_root_is_resolved(tmp_path, monkeypatch):
     assert FsObjectStore("../data").root == (tmp_path.parent / "data").resolve()
 
 
+# --- sources ------------------------------------------------------------------------------
+
+
+async def test_the_source_of_a_key_is_the_path_of_its_file(store, root):
+    key = original(".pdf")
+    await store.put_bytes(key, b"%PDF")
+    source = store.source_for(key)
+    assert source == str(root.resolve().joinpath(*key.split("/")))
+    assert Path(source).read_bytes() == b"%PDF"
+    assert store.source_for(keys.markdown_sidecar_key(key)) == source + ".md"
+
+
+async def test_an_upload_recorded_before_the_store_is_read_by_its_source(store, root):
+    # What the upload routes recorded: the resolved path of the file in data_dir.
+    root.mkdir()
+    legacy = root.resolve() / "1713700000000_a1b2_report.pdf"
+    legacy.write_bytes(b"%PDF legacy")
+    key = store.key_for_source(str(legacy))
+    assert key == "legacy/1713700000000_a1b2_report.pdf"
+    assert store.source_for(key) == str(legacy)
+    assert await read_all(store, key) == b"%PDF legacy"
+
+
+async def test_a_relative_source_from_before_data_dir_was_resolved_is_read_against_the_working_directory(
+    tmp_path, monkeypatch
+):
+    # Up to v1.1.7 the upload routes recorded ``source`` as DATA_DIR joined to
+    # the name, unresolved: "../data/<name>" with the default DATA_DIR, read
+    # from the API's working directory (/app/openrag).
+    (tmp_path / "app" / "openrag").mkdir(parents=True)
+    data = tmp_path / "app" / "data"
+    data.mkdir()
+    (data / "1700000000000_ab12_report.pdf").write_bytes(b"%PDF old")
+    monkeypatch.chdir(tmp_path / "app" / "openrag")
+    store = FsObjectStore("../data")
+
+    key = store.key_for_source("../data/1700000000000_ab12_report.pdf")
+
+    assert key == "legacy/1700000000000_ab12_report.pdf"
+    assert await read_all(store, key) == b"%PDF old"
+    # One that leads out of the root names nothing, as an absolute one does.
+    assert store.key_for_source("../data/../outside.pdf") is None
+    assert store.key_for_source("../elsewhere/1700000000000_ab12_report.pdf") is None
+
+
+def test_a_source_is_read_against_the_resolved_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    store = FsObjectStore(tmp_path / "link")
+    key = original()
+    assert store.source_for(key) == str(real.joinpath(*key.split("/")))
+    assert store.key_for_source(str(real.joinpath(*key.split("/")))) == key
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "legacy/x.pdf",
+        "originals/x.pdf",
+        f"originals/ZG9jcw/cmVwb3J0/.{'0' * 32}.pdf.meta",
+        ".part-0123",
+        "../outside.pdf",
+    ],
+)
+def test_a_path_under_the_root_that_no_key_names_has_no_key(store, root, relative):
+    assert store.key_for_source(str(root.resolve() / relative)) is None
+
+
+async def test_a_source_through_a_symlink_out_of_the_root_reads_nothing(store, root, tmp_path):
+    # key_for_source is lexical; the key it gives is confined when it is used.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.pdf").write_bytes(b"secret")
+    root.mkdir()
+    (root / "escape").symlink_to(outside, target_is_directory=True)
+    key = store.key_for_source(str(root.resolve() / "escape" / "secret.pdf"))
+    assert key == "legacy/escape/secret.pdf"
+    with pytest.raises(ObjectStoreError):
+        await read_all(store, key)
+    with pytest.raises(ObjectStoreError):
+        await store.delete(key)
+    assert (outside / "secret.pdf").exists()
+
+
 # --- nothing left behind -------------------------------------------------------------
 
 
@@ -264,6 +352,67 @@ async def test_a_call_cancelled_while_its_thread_acquires_releases_what_it_got(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert released(gate.result)
+
+
+@pytest.mark.parametrize("call", ["put", "copy"])
+async def test_a_name_too_long_for_the_filesystem_is_refused_as_the_callers(store, root, monkeypatch, call):
+    # Keys fit a 255-byte name; a filesystem with shorter ones, or a DATA_DIR
+    # past PATH_MAX, refuses it: retrying the same key can't succeed.
+    def too_long(*args):
+        raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))
+
+    source = original()
+    await store.put_bytes(source, b"x")
+    if call == "put":
+        monkeypatch.setattr(store, "_create_temp", too_long)
+        operation = store.put_bytes(original(), b"x")
+    else:
+        monkeypatch.setattr(store, "_copy", too_long)
+        operation = store.copy(source, original())
+
+    with pytest.raises(InvalidObjectKeyError) as caught:
+        await operation
+    assert caught.value.status_code == 400
+
+
+async def test_another_filesystem_error_on_a_write_stays_the_stores(store, monkeypatch):
+    def failing(*args):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(store, "_create_temp", failing)
+    with pytest.raises(ObjectStoreError):
+        await store.put_bytes(original(), b"x")
+
+
+async def test_a_call_under_an_expired_anyio_scope_waits_for_its_thread_without_spinning(
+    store, root, monkeypatch, make_gate
+):
+    # An anyio scope (MCP tool calls run in them) cancels a waiting task on
+    # every pass of the event loop: each one used to wake the wait for the
+    # thread, a loop that took a core for as long as the thread ran.
+    key = original()
+    await store.put_bytes(key, b"x")
+    gate = make_gate(store._delete)
+    monkeypatch.setattr(store, "_delete", gate)
+    waits = []
+    shield = asyncio.shield
+    monkeypatch.setattr(cancellation.asyncio, "shield", lambda job: waits.append(job) or shield(job))
+
+    async def delete():
+        with anyio.move_on_after(0.01) as scope:
+            await store.delete(key)
+            await anyio.sleep(5)  # where the scope's cancel lands
+        return scope
+
+    task = asyncio.create_task(delete())
+    assert await asyncio.to_thread(gate.entered.wait, 5)
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    gate.release.set()
+
+    assert (await task).cancelled_caught
+    assert not root.joinpath(*key.split("/")).exists()
+    assert len(waits) <= 3
 
 
 @pytest.mark.parametrize("ending", ["cancel", "timeout"])
@@ -546,3 +695,51 @@ async def test_filesystem_calls_run_off_the_event_loop(store, monkeypatch):
     await store.delete(key)
     assert {name for name, _ in calls} == {"resolve", "open", "read", "write", "replace"}
     assert [name for name, on_loop in calls if on_loop] == []
+
+
+# --- listing ---------------------------------------------------------------------------
+
+
+async def test_a_listing_of_legacy_is_every_file_outside_the_prefixes(store, root):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "1713700000000_a1b2_report.pdf").write_bytes(b"old")
+    (root / "older" / "dir").mkdir(parents=True)
+    (root / "older" / "dir" / "b.pdf").write_bytes(b"older")
+    # The store's metadata beside a file, and a stray hidden file.
+    (root / ".1713700000000_a1b2_report.pdf.meta").write_text("{}")
+    (root / ".hidden").write_bytes(b"x")
+    await store.put_bytes(original(), b"new")
+
+    listed = sorted([item.key async for item in store.list_objects("legacy")])
+
+    assert listed == ["legacy/1713700000000_a1b2_report.pdf", "legacy/older/dir/b.pdf"]
+
+
+async def test_a_listing_follows_no_symlink(store, root, tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "dir").mkdir(parents=True)
+    (outside / "secret.pdf").write_bytes(b"secret")
+    (outside / "dir" / "x.pdf").write_bytes(b"secret")
+    key = original()
+    await store.put_bytes(key, b"mine")
+    directory = (root / key).parent
+    (directory / "link.pdf").symlink_to(outside / "secret.pdf")
+    (directory / "linked-dir").symlink_to(outside / "dir")
+    (root / "1713700000000_a1b2_link.pdf").symlink_to(outside / "secret.pdf")
+
+    assert [item.key async for item in store.list_objects("originals")] == [key]
+    assert [item async for item in store.list_objects("legacy")] == []
+
+
+async def test_a_symlinked_prefix_is_not_listed(store, root, tmp_path):
+    outside = tmp_path / "outside-tmp"
+    outside.mkdir()
+    (outside / "x.pdf").write_bytes(b"x")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "tmp").symlink_to(outside)
+
+    assert [item async for item in store.list_objects("tmp")] == []
+
+
+async def test_nothing_is_listed_before_the_first_write(store):
+    assert [item async for item in store.list_objects("legacy")] == []

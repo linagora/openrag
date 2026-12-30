@@ -1,6 +1,6 @@
 import { ApiError, request } from "./client";
 import {
-  listPartitions,
+  listPartitionsIncludingNonMember,
   listPartitionMembers,
   addPartitionMember,
   removePartitionMember,
@@ -156,7 +156,7 @@ export interface UserMembershipsResult {
 }
 
 export async function listUserMemberships(userId: number): Promise<UserMembershipsResult> {
-  const { partitions } = await listPartitions();
+  const { partitions } = await listPartitionsIncludingNonMember();
   const rows = await Promise.all(
     partitions.map(async (p) => {
       try {

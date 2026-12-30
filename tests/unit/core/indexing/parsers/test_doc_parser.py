@@ -121,10 +121,14 @@ class TestParse:
             content_type=DocumentType.DOC,
             raw_bytes=b"\xd0\xcf\x11\xe0fake-doc",
             source_path=str(src),
+            object_key="originals/legacy.doc",
         )
         await DocParser(docx_parser=docx_parser).parse(document)
 
         forwarded = docx_parser.parse.await_args.args[0]
+        # A parser pool handed the .docx must not be sent to read the .doc's object.
+        assert forwarded.object_key is None
+        assert forwarded.pooled_file(forwarded.source_path).key is None
         assert forwarded.source_path != str(src), "the converted .docx still points at the original .doc"
         assert forwarded.source_path.endswith(".docx")
         assert forwarded.raw_bytes is None, "the converted .docx was read into memory anyway"

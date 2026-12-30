@@ -55,22 +55,25 @@ async def test_scan_opens_the_catalog_without_migrations_and_closes_it_on_failur
     import core.config
     import services.persistence.connection
     import services.storage.orphan_originals
-    from core.config.infrastructure import RDBConfig, VectorDBConfig
+    from core.config.infrastructure import RDBConfig, UploadStoreConfig, VectorDBConfig
     from services.persistence.document_repo import PgDocumentRepository
     from services.persistence.job_repo import PgJobRepository
+    from services.storage.fs_object_store import FsObjectStore
 
     settings = SimpleNamespace(
         rdb=RDBConfig(database=None),
         vectordb=VectorDBConfig(collection_name="test"),
         paths=SimpleNamespace(data_dir=tmp_path),
+        upload_store=UploadStoreConfig(),
     )
     monkeypatch.setattr(core.config, "load_config", lambda: settings)
     manager = AsyncMock()
     connection = MagicMock(return_value=manager)
     monkeypatch.setattr(services.persistence.connection, "ConnectionManager", connection)
 
-    async def failed_scan(repo, data_dir, **kwargs):
-        assert data_dir == tmp_path
+    async def failed_scan(repo, store, **kwargs):
+        # The store the API keeps uploads in: here, the filesystem under DATA_DIR.
+        assert isinstance(store.inner, FsObjectStore) and store.inner.root == tmp_path.resolve()
         job_repo = kwargs.pop("job_repo")
         assert kwargs == {"min_age_seconds": 48 * 3600, "delete": True}
         # The job records sit in the catalog database, behind the same connection.

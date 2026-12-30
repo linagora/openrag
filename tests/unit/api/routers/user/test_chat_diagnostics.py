@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import api.dependencies.token_budget as token_budget
 import api.routers.user.chat as chat_router
 import pytest
 from api.dependencies.retrieval_diagnostics import RetrievalDiagnosticsGuard
@@ -22,7 +23,7 @@ async def test_chat_router_forwards_http_request_id(monkeypatch):
             return {"choices": [{"message": {"content": "answer"}}]}
 
     monkeypatch.setattr(chat_router, "is_direct_llm_model", lambda *_args: True)
-    monkeypatch.setattr(chat_router, "get_num_tokens", lambda: lambda text: len(text.split()))
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: lambda text: len(text.split()))
     request = OpenAIChatCompletionRequest(
         model="direct-model",
         messages=[{"role": "user", "content": "question"}],

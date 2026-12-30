@@ -539,3 +539,63 @@ async def test_a_percent_encoded_secret_in_the_callback_path_is_not_logged(
         assert "PATH" not in logged["error"]
         assert "%20" not in logged["error"]
         assert "cozy.example.com" in logged["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_an_error_callback_says_what_failed_and_whether_a_retry_can_help(
+    captured_body: dict, retryable: bool
+) -> None:
+    """#1536: a client could not tell "retry later" (Milvus throttled) from
+    "never" (no indexable content) and resent files that could never index."""
+    from core.utils.failure_kind import Failure
+
+    await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "alice.mycozy.cloud",
+        "file-123",
+        "error",
+        {"doc_rev": "1-a"},
+        failure=Failure("dependency", "dependency_unavailable", retryable),
+    )
+
+    body = captured_body["body"]
+    assert body["error_code"] == "dependency_unavailable"
+    assert "error_reason" not in body  # the internal text never leaves the server
+    assert body["retryable"] is retryable
+    assert body["metadata"] == {"doc_rev": "1-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_success_callback_carries_no_failure_fields(captured_body: dict) -> None:
+    from core.utils.failure_kind import Failure
+
+    await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "alice.mycozy.cloud",
+        "file-123",
+        "success",
+        {},
+        failure=Failure("dependency", "dependency_unavailable", True),
+    )
+
+    assert "error_code" not in captured_body["body"]
+    assert "retryable" not in captured_body["body"]
+
+
+@pytest.mark.asyncio
+async def test_an_error_callback_without_a_failure_kind_omits_both_fields(captured_body: dict) -> None:
+    # A caller that could not classify the failure sends no reason rather than a
+    # made-up one: the client then falls back to the plain "error" status.
+    await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "alice.mycozy.cloud",
+        "file-123",
+        "error",
+        {},
+        failure=None,
+    )
+
+    assert captured_body["body"]["status"] == "error"
+    assert "error_code" not in captured_body["body"]
+    assert "retryable" not in captured_body["body"]

@@ -15,6 +15,11 @@ def validate_scan_options(
     """Validate before opening storage and return a representable cutoff."""
     if not partition or partition == "all":
         raise ValueError("A concrete partition is required; the 'all' wildcard is not supported")
+    return scan_cutoff(page_size, grace_seconds, now=now)
+
+
+def scan_cutoff(page_size: int, grace_seconds: float, *, now: datetime | None = None) -> datetime:
+    """Validate the options every partition's scan shares and return a representable cutoff."""
     if not 1 <= page_size <= 1000:
         raise ValueError("Page size must be between 1 and 1000")
     if not 0 <= grace_seconds < float("inf"):

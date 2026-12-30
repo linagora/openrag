@@ -8,7 +8,7 @@ import uuid
 import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
-from core.utils.exceptions import FileFenceLostError
+from core.utils.exceptions import FileFenceLostError, PostgresError
 from services.persistence.document_repo import _require_file_fence
 from services.storage.postgres_store import PostgresStore
 
@@ -34,6 +34,22 @@ async def _acquire(store, holder_id, *, kind=FileFenceKind.INDEX, ttl=HOUR, file
 async def _job(store, status: DocumentStatus) -> str:
     job_id = uuid.uuid4().hex
     await store.job_repo.upsert_job(IndexationJob(id=job_id, status=status, partition=PARTITION, file_id=FILE_ID))
+    return job_id
+
+
+async def _queue_job(store, status: DocumentStatus) -> str:
+    """A queue job of the file, tied to its partition by id as enqueue records it."""
+    job_id = uuid.uuid4().hex
+    await store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, partition_id, file_id, lane)
+        SELECT $1, $2, p.partition, p.id, $4, 'cpu' FROM partitions p WHERE p.partition = $3
+        """,
+        job_id,
+        status.value,
+        PARTITION,
+        FILE_ID,
+    )
     return job_id
 
 
@@ -70,6 +86,70 @@ async def test_a_free_fence_is_taken(store):
     assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) == fence
 
 
+async def test_acquiring_on_the_callers_connection_rolls_back_with_its_transaction(store):
+    async with store.pool.acquire() as connection:
+        transaction = connection.transaction()
+        await transaction.start()
+        try:
+            fence = await store.file_fence_repo.acquire(
+                partition=PARTITION,
+                file_id=FILE_ID,
+                kind=FileFenceKind.INDEX,
+                holder_id="queue-job",
+                ttl_seconds=HOUR,
+                _connection=connection,
+            )
+            assert fence.holder_id == "queue-job"
+            assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) is None
+        finally:
+            await transaction.rollback()
+
+    assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) is None
+
+
+async def test_acquiring_uses_current_clock_after_waiting_in_callers_transaction(store):
+    await _acquire(store, "expired-holder")
+
+    async with store.pool.acquire() as connection, connection.transaction():
+        transaction_started_at = await connection.fetchval("SELECT now()")
+        await store.pool.execute(
+            "UPDATE file_fences SET expires_at = $3::timestamptz + interval '10 milliseconds' "
+            "WHERE partition_name = $1 AND file_id = $2",
+            PARTITION,
+            FILE_ID,
+            transaction_started_at,
+        )
+        await store.pool.execute("SELECT pg_sleep(0.02)")
+
+        fence = await store.file_fence_repo.acquire(
+            partition=PARTITION,
+            file_id=FILE_ID,
+            kind=FileFenceKind.INDEX,
+            holder_id="queue-job",
+            ttl_seconds=HOUR,
+            _connection=connection,
+        )
+
+        assert fence.holder_id == "queue-job"
+
+
+async def test_fence_expiry_starts_after_conflicting_row_wait(store):
+    await _acquire(store, "expired-holder", ttl=0)
+    async with store.pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                PARTITION,
+                FILE_ID,
+            )
+            pending = asyncio.create_task(_acquire(store, "new-holder", ttl=0.1))
+            await _wait_until_blocked_by(store, connection)
+            await asyncio.sleep(0.2)
+        fence = await asyncio.wait_for(pending, timeout=5)
+    assert fence.holder_id == "new-holder"
+    assert await store.pool.fetchval("SELECT $1::timestamptz > clock_timestamp()", fence.expires_at)
+
+
 async def test_a_held_fence_reports_its_holder(store):
     await _acquire(store, "task-a")
 
@@ -97,6 +177,37 @@ async def test_an_expired_fence_is_taken(store):
     assert fence.holder_id == "task-b"
 
 
+async def test_a_holder_acquiring_again_keeps_its_fence_while_a_queue_job_waits(store):
+    # The handoff to a waiting queue job is for a fence just freed, never for
+    # one its holder is renewing.
+    await _acquire(store, "task-a")
+    await _queue_job(store, DocumentStatus.QUEUED)
+
+    fence = await _acquire(store, "task-a")
+
+    assert fence.holder_id == "task-a"
+
+
+async def test_expired_ray_job_fence_is_taken(store):
+    holder = await _job(store, DocumentStatus.QUEUED)
+    await _acquire(store, holder, ttl=0)
+
+    fence = await _acquire(store, "task-b")
+
+    assert fence.holder_id == "task-b"
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
+    holder = await _queue_job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == holder
+
+    await store.pool.execute("UPDATE jobs SET status = 'CANCELLED' WHERE id = $1", holder)
+    assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == "other"
+
+
 @pytest.mark.parametrize("status", [DocumentStatus.COMPLETED, DocumentStatus.FAILED, DocumentStatus.CANCELLED])
 async def test_an_index_fence_whose_job_is_over_is_taken(store, status):
     holder = await _job(store, status)
@@ -105,6 +216,25 @@ async def test_an_index_fence_whose_job_is_over_is_taken(store, status):
     fence = await _acquire(store, "task-b")
 
     assert fence.holder_id == "task-b"
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.COMPLETED, DocumentStatus.FAILED, DocumentStatus.CANCELLED])
+async def test_an_index_fence_whose_job_is_over_is_kept_from_who_must_not_take_over_a_task(store, status):
+    # A job can read as over while its worker still writes: only its lease says
+    # it stopped. A cleanup retry with nothing to do must not cost it its fence.
+    holder = await _job(store, status)
+    await _acquire(store, holder)
+
+    fence = await store.file_fence_repo.acquire(
+        partition=PARTITION,
+        file_id=FILE_ID,
+        kind=FileFenceKind.DELETE,
+        holder_id="retry",
+        ttl_seconds=HOUR,
+        take_over_finished_task=False,
+    )
+
+    assert fence.holder_id == holder
 
 
 @pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
@@ -132,6 +262,81 @@ async def test_a_delete_fence_is_not_freed_by_a_job_row(store):
     fence = await _acquire(store, "task-b")
 
     assert fence.holder_id == holder
+
+
+# ── What may still be writing the file (get_live): the lease alone ────
+
+
+async def test_a_held_fence_is_live(store):
+    await _acquire(store, "task-a")
+
+    fence = await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)
+
+    assert fence.holder_id == "task-a"
+
+
+async def test_an_expired_fence_is_not_live_though_its_row_is_still_there(store):
+    await _acquire(store, "task-a", ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+    assert (await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID)).holder_id == "task-a"
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.COMPLETED, DocumentStatus.FAILED, DocumentStatus.CANCELLED])
+async def test_an_index_fence_stays_live_while_its_lease_runs_whatever_its_job_says(store, status):
+    # A job can turn terminal while its worker still writes (an API restart's
+    # fail_orphaned_jobs): acquire may take such a fence, a reader must not trust it.
+    holder = await _job(store, status)
+    await _acquire(store, holder)
+
+    assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_index_fence_whose_job_runs_is_live(store, status):
+    holder = await _job(store, status)
+    await _acquire(store, holder)
+
+    assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_expired_index_fence_of_an_unfinished_queue_job_is_live(store, status):
+    # A queued job renews nothing while it waits for a worker, and acquire
+    # keeps its fence past the lease: what may still write the file says so too.
+    holder = await _queue_job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+    await store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder)
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_expired_index_fence_of_an_unfinished_ray_job_is_not_live(store, status):
+    holder = await _job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+async def test_an_expired_delete_fence_is_not_live_whatever_its_job_row_says(store):
+    holder = await _queue_job(store, DocumentStatus.QUEUED)
+    await _acquire(store, holder, kind=FileFenceKind.DELETE, ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+async def test_a_delete_fence_is_live_whatever_its_job_row_says(store):
+    holder = await _job(store, DocumentStatus.COMPLETED)
+    await _acquire(store, holder, kind=FileFenceKind.DELETE)
+
+    assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+
+async def test_a_free_file_has_no_live_fence(store):
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
 
 
 async def test_fences_of_different_files_are_independent(store):
@@ -448,3 +653,55 @@ async def test_an_expired_fence_still_held_lets_its_holder_commit(store):
     )
 
     assert written is True
+
+
+@pytest.mark.parametrize("commit", [True, False])
+@pytest.mark.parametrize("replace", [True, False])
+async def test_catalog_recovery_waits_for_the_fenced_write(store, commit, replace):
+    from datetime import UTC, datetime
+
+    repo = store.document_repo
+    stamp = datetime.now(UTC)
+    if replace:
+        await repo.add_file_to_partition(file_id=FILE_ID, partition=PARTITION, file_metadata={})
+    await _acquire(store, "writer")
+    async with store.pool.acquire() as writer:
+        tx = writer.transaction()
+        await tx.start()
+        await _require_file_fence(writer, PARTITION, FILE_ID, "writer")
+        if replace:
+            await writer.execute(
+                "UPDATE files SET indexed_at=$3 WHERE partition_name=$1 AND file_id=$2", PARTITION, FILE_ID, stamp
+            )
+        else:
+            await writer.execute(
+                "INSERT INTO files(partition_name,file_id,indexed_at,file_metadata) VALUES ($1,$2,$3,'{}')",
+                PARTITION,
+                FILE_ID,
+                stamp,
+            )
+        reading = asyncio.create_task(repo.catalog_write_landed(PARTITION, FILE_ID, "writer", stamp))
+        await _wait_until_blocked_by(store, writer)
+        if commit:
+            await tx.commit()
+        else:
+            await tx.rollback()
+        assert await reading is commit
+    assert await repo.catalog_write_landed(PARTITION, FILE_ID, "lost", stamp) is None
+    assert await repo.catalog_write_landed(PARTITION, FILE_ID, None, stamp) is None
+    assert await repo.catalog_write_landed(PARTITION, FILE_ID, "writer", None) is None
+
+
+async def test_catalog_recovery_limits_the_wait_for_a_stalled_writer(store):
+    from datetime import UTC, datetime
+
+    await _acquire(store, "writer")
+    async with store.pool.acquire() as writer, writer.transaction():
+        await _require_file_fence(writer, PARTITION, FILE_ID, "writer")
+        start = asyncio.get_running_loop().time()
+        with pytest.raises(PostgresError) as error:
+            await asyncio.wait_for(
+                store.document_repo.catalog_write_landed(PARTITION, FILE_ID, "writer", datetime.now(UTC)), timeout=10
+            )
+        assert isinstance(error.value.__cause__, TimeoutError)
+        assert 4.5 <= asyncio.get_running_loop().time() - start < 9

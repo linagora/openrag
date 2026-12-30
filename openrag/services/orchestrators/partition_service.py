@@ -27,7 +27,7 @@ raised). The container supplies both from settings/the catalog store.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -56,6 +56,7 @@ from core.utils.exceptions import (
 )
 from core.utils.logging import get_logger
 from core.vector_stores.vector_field import is_vector_field_key
+from services.storage.committed_chunks import STAMP_FIELDS, drop_stale_rows
 from services.workers.task_cancellation import cancel_active_indexing_tasks, count_active_indexing_tasks
 
 if TYPE_CHECKING:
@@ -108,6 +109,7 @@ class PartitionService:
         config: Settings | None = None,
         task_state_manager: Any = None,
         task_state_manager_factory: Callable[[], Any] | None = None,
+        count_unfinished_jobs: Callable[[str], Awaitable[int]] | None = None,
         task_cancel_timeout: float = 60.0,
         prompt_repo: Any = None,
         topic_tag_repo: Any = None,
@@ -125,6 +127,8 @@ class PartitionService:
         self._config = config
         self._task_state_manager = task_state_manager
         self._task_state_manager_factory = task_state_manager_factory
+        # With the queue backend: a partition's unfinished queue jobs, in place of the Ray tasks.
+        self._count_unfinished_jobs = count_unfinished_jobs
         self._task_cancel_timeout = task_cancel_timeout
         self._partition_locks: dict[str, asyncio.Lock] = {}
         self._originals_cleaner = originals_cleaner
@@ -557,18 +561,20 @@ class PartitionService:
                 partition=partition,
             )
         cleaner = self._originals_cleaner
-        sources: list[str] = []
+        originals: list[str] = []
         if cleaner is not None:
             # On the operation lock's connection when there is one: another
             # from the pool, while that one is held, could wait for ever.
-            sources = await cleaner.sources_in_partition(partition, getattr(operation, "list_partition_sources", None))
+            originals = await cleaner.originals_in_partition(
+                partition, getattr(operation, "list_partition_originals", None)
+            )
         deleted = await self._delete_partition_for_operation(partition, operation=operation)
         if deleted and self._config is not None:
             self._config.partitions.pop(partition, None)
-        if cleaner is not None and sources:
+        if cleaner is not None and originals:
             # Right after the rows: a failure of the leftover-vector cleanup
             # below fails the delete, and a retry finds the partition gone.
-            self._delete_originals_in_background(cleaner, partition, sources)
+            self._delete_originals_in_background(cleaner, partition, originals)
         if collection_exists:
             try:
                 deleted = await self._vector_store.delete_by_filter({"partition": partition})
@@ -587,19 +593,19 @@ class PartitionService:
                 )
         logger.info("Partition successfully deleted.", partition=partition)
 
-    def _delete_originals_in_background(self, cleaner: OriginalsCleaner, partition: str, sources: list[str]) -> None:
+    def _delete_originals_in_background(self, cleaner: OriginalsCleaner, partition: str, keys: list[str]) -> None:
         """Delete a deleted partition's originals without holding the request.
 
         A partition can hold thousands of files. A cleanup the process stops
         before it ends leaves files for the orphan script.
         """
         task = asyncio.create_task(
-            cleaner.delete_unreferenced(sources),
+            cleaner.delete_unreferenced(keys),
             name=f"delete-originals:{partition}",
         )
         self._original_cleanups.add(task)
         task.add_done_callback(self._original_cleanups.discard)
-        logger.bind(partition=partition, count=len(sources)).info(
+        logger.bind(partition=partition, count=len(keys)).info(
             "Deleting a deleted partition's uploaded originals in the background."
         )
 
@@ -632,7 +638,7 @@ class PartitionService:
                 self._validate_preset_refs({**current, **updates})
                 # Only the incoming value is checked — a *stored* name that went
                 # stale (endpoint deleted later) must not block unrelated PATCHes;
-                # QueryService falls back to the default LLM for those at runtime.
+                # ChatService falls back to the default LLM for those at runtime.
                 if updates.get("chat_llm"):
                     self._validate_chat_llm_ref(updates["chat_llm"])
                 if updates.get("embedder"):
@@ -690,12 +696,9 @@ class PartitionService:
         new_field = getattr(embedders.get(embedder), "vector_field", None)
         if old_field is not None and old_field == new_field:
             return
-        if await self._partition_repo.get_partition_file_count(partition) > 0:
-            raise ConflictError(
-                f"Partition '{partition}' has indexed files, which would disappear from search "
-                f"if its embedder changed. Use POST /partition/{partition}/embedder-swap to re-embed them.",
-                code="PARTITION_HAS_INDEXED_FILES",
-            )
+        # First for the quick answer: a partition with files is refused whatever
+        # is in progress, without asking Ray while this holds the partition's lock.
+        await self._refuse_if_it_has_files(partition)
         # An upload in flight has no file row yet, but already writes with the old embedder.
         active = await self._count_active_indexing_tasks(partition)
         if active:
@@ -710,8 +713,22 @@ class PartitionService:
                 f"A file is being copied into partition '{partition}'. Change its embedder once the copy finishes.",
                 code="INDEXING_IN_PROGRESS",
             )
+        # Again, last: a task or copy that ended since the first count has its
+        # file row by now, and the fence lets no new one start. Counted only
+        # first, it would be in neither count.
+        await self._refuse_if_it_has_files(partition)
+
+    async def _refuse_if_it_has_files(self, partition: str) -> None:
+        if await self._partition_repo.get_partition_file_count(partition) > 0:
+            raise ConflictError(
+                f"Partition '{partition}' has indexed files, which would disappear from search "
+                f"if its embedder changed. Use POST /partition/{partition}/embedder-swap to re-embed them.",
+                code="PARTITION_HAS_INDEXED_FILES",
+            )
 
     async def _count_active_indexing_tasks(self, partition: str) -> int:
+        if self._count_unfinished_jobs is not None:
+            return await self._count_unfinished_jobs(partition)
         task_state_manager = self._task_state_manager
         if task_state_manager is None and self._task_state_manager_factory is not None:
             task_state_manager = self._task_state_manager_factory()
@@ -816,7 +833,7 @@ class PartitionService:
         """Assignment-time check: ``chat_llm`` must name a catalogued LLM endpoint.
 
         Only guards assignment — a stored name can go stale afterwards (the
-        endpoint may be renamed or deleted), which QueryService tolerates by
+        endpoint may be renamed or deleted), which ChatService tolerates by
         falling back to the default LLM at request time.
         """
         if chat_llm not in self._require_config().models.llm:
@@ -920,7 +937,7 @@ class PartitionService:
             retrieval=RetrievalPipelineConfig(**ret_preset),
             collection_name=row.get("collection_name"),
             # This value feeds Settings.partitions, so it's what
-            # QueryService._resolve_chat_history_depth actually reads at chat time.
+            # ChatService._resolve_chat_history_depth actually reads at chat time.
             chat_history_depth=row.get("chat_history_depth") or self._legacy_chat_history_depth_fallback(),
             chat_llm=row.get("chat_llm"),
             generation_prompt_names=row.get("generation_prompt_names") or {},
@@ -960,7 +977,7 @@ class PartitionService:
         """Value substituted for a partition row still holding the pre-guard ``0``.
 
         ``0`` used to mean "inherit the global default" (``config.rag.chat_history_depth``,
-        see ``QueryService._resolve_chat_history_depth``). New writes can no longer
+        see ``ChatService._resolve_chat_history_depth``). New writes can no longer
         produce ``0`` (``ge=1`` on ``CreatePartitionRequest``/``UpdatePartitionRequest``),
         but a row written before that guard existed may still have it stored — read it
         from the live config, not a hardcoded constant, so a legacy row keeps resolving
@@ -1010,7 +1027,7 @@ class PartitionService:
         """Return the document-level topic tags stored for one file.
 
         Reads through the existing topic-tag repository (populated at indexing
-        by ``indexer_actor._replace_topic_tags_if_needed``). An empty list
+        by the worker, a queue attempt's with its catalog commit). An empty list
         means the file has no tags — tagging disabled, not yet run, or the
         tagger returned nothing. Repository errors propagate like any other
         catalog read failure; they are never masked as "no tags".
@@ -1036,11 +1053,20 @@ class PartitionService:
         rows = await self._vector_store.query_chunks_by_filter(
             self._collection,
             {"partition": partition, "file_id": file_id},
-            output_fields=["_id", "page"],
+            output_fields=["_id", "page", *STAMP_FIELDS],
         )
+        # Only the committed version: a replacement's older chunks can outlive it until cleanup runs.
+        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
         if len(rows) > limit:
             rows = rows[:limit]
         return [{k: row[k] for k in ("_id", "page") if k in row} for row in rows]
+
+    async def drop_stale_chunk_rows(self, rows: list[dict], *, partition: str, file_id: str) -> list[dict]:
+        """The rows of one file's chunks that belong to the version the catalog holds.
+
+        For the readers outside this service that list a file's chunks themselves (the MCP tools).
+        """
+        return await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
 
     async def list_all_chunks(
         self,
@@ -1055,6 +1081,10 @@ class PartitionService:
         to the vector store so the document detail view costs O(file) instead of
         O(partition). ``limit`` caps the number of chunks returned (a defensive
         bound for pathologically large files).
+
+        Only each file's committed version is returned. A file the store read
+        caught part-way through an upload or a replacement that has committed
+        since is read once more (see ``drop_stale_rows``).
         """
         _validate_limit(limit)
         await self._ensure_partition(partition)
@@ -1067,10 +1097,19 @@ class PartitionService:
         filters: dict[str, Any] = {"partition": partition}
         if file_id is not None:
             filters["file_id"] = file_id
-        rows = await self._vector_store.query_chunks_by_filter(
-            self._collection,
-            filters,
-            output_fields=["*"],
+
+        async def read(filters: dict[str, Any]) -> list[dict[str, Any]]:
+            return await self._vector_store.query_chunks_by_filter(self._collection, filters, output_fields=["*"])
+
+        # Only the committed version of each file, before the limit so it counts what is shown. A file
+        # uploaded or replaced while the partition was being read is read again, or it would be missing
+        # or cut short.
+        rows = await drop_stale_rows(
+            self._document_repo,
+            await read(filters),
+            partition=partition,
+            file_id=file_id,
+            reread=lambda file_ids: read({"partition": partition, "file_id": file_ids}),
         )
         if limit is not None and len(rows) > limit:
             rows = rows[:limit]
@@ -1197,7 +1236,7 @@ class PartitionService:
     @staticmethod
     def _raise_if_last_owner(status: str, partition: str, user_id: int) -> None:
         # A partition without an owner has nobody left to manage its members
-        # (only admins under SUPER_ADMIN_MODE bypass the owner check).
+        # but an admin.
         if status == "last_owner":
             raise ConflictError(
                 f"User {user_id} is the last owner of partition '{partition}'. Make another member owner first.",

@@ -97,6 +97,13 @@ class ObjectStoreConformance:
     LARGE_OBJECT_BYTES: int = 6 * 1024 * 1024 + 123
     # Over S3's 1,000 keys per DeleteObjects call.
     DELETE_MANY_COUNT: int = 1001
+    # True when stat and copy give the SHA-256 put_stream returned. False when
+    # the store doesn't keep it (S3): they give None, as the port allows.
+    KEEPS_SHA256: bool = True
+
+    def stored_sha256(self, data: bytes) -> str | None:
+        """The SHA-256 ``stat`` gives for ``data``."""
+        return sha256(data) if self.KEEPS_SHA256 else None
 
     @pytest.fixture
     def store(self) -> ObjectStore:
@@ -142,7 +149,10 @@ class ObjectStoreConformance:
     async def test_stat_matches_the_put(self, store):
         key = original()
         put = await store.put_bytes(key, b"abc", {"filename": "a.pdf"})
-        assert await store.stat(key) == put
+        assert put.sha256 == sha256(b"abc")
+        assert await store.stat(key) == ObjectInfo(
+            key=key, size=3, sha256=self.stored_sha256(b"abc"), metadata=put.metadata
+        )
 
     async def test_put_replaces_content_and_metadata(self, store):
         key = original()
@@ -151,7 +161,7 @@ class ObjectStoreConformance:
         assert await read_all(store, key) == b"second"
         info = await store.stat(key)
         assert dict(info.metadata) == {"filename": "v2.pdf"}
-        assert info.sha256 == sha256(b"second")
+        assert info.sha256 == self.stored_sha256(b"second")
 
     # --- metadata -----------------------------------------------------------------
 
@@ -361,6 +371,13 @@ class ObjectStoreConformance:
         assert await read_all(store, key) == b"two"
         assert dict((await store.stat(key)).metadata) == {}
 
+    async def test_discard_deletes_and_never_raises(self, store):
+        key = original()
+        await store.put_bytes(key, b"x")
+        await store.discard(key)
+        assert not await store.exists(key)
+        await store.discard(key)
+
     async def test_delete_many(self, store):
         present = [keys.tmp_key(".txt") for _ in range(self.DELETE_MANY_COUNT)]
         await asyncio.gather(*(store.put_bytes(k, b"x") for k in present))
@@ -387,7 +404,7 @@ class ObjectStoreConformance:
         await store.put_bytes(src, data, {"filename": "rapport été.pdf"})
         info = await store.copy(src, dst)
         assert info == ObjectInfo(
-            key=dst, size=len(data), sha256=sha256(data), metadata={"filename": "rapport été.pdf"}
+            key=dst, size=len(data), sha256=self.stored_sha256(data), metadata={"filename": "rapport été.pdf"}
         )
         assert await read_all(store, dst) == data
         assert await store.stat(dst) == info
@@ -474,6 +491,118 @@ class ObjectStoreConformance:
         with pytest.raises(ValueError):
             await store.presign_get(original(), ttl)
 
+    # --- listing ---------------------------------------------------------------------
+
+    async def test_a_listing_finds_the_objects_under_its_prefix_and_only_them(self, store):
+        from datetime import UTC, datetime, timedelta
+
+        kept = {
+            "originals": [original(), original(".docx", file_id="other"), keys.markdown_sidecar_key(original())],
+            "uploads": [keys.upload_key(keys.new_upload_id(), ".txt")],
+            "tmp": [keys.tmp_key(".pdf")],
+            "legacy": [keys.legacy_key("1713700000000_a1b2_report.pdf"), keys.legacy_key("old/b.pdf")],
+        }
+        before = datetime.now(UTC) - timedelta(minutes=5)
+        for prefix_keys in kept.values():
+            for key in prefix_keys:
+                # With metadata: what a store keeps beside an object is not listed.
+                await store.put_bytes(key, key.encode(), {"origin": "test"})
+
+        for prefix, prefix_keys in kept.items():
+            listed = [item async for item in store.list_objects(prefix)]
+            assert sorted(item.key for item in listed) == sorted(prefix_keys)
+            for item in listed:
+                assert item.size == len(item.key.encode())
+                assert before <= item.modified <= datetime.now(UTC) + timedelta(minutes=5)
+
+    async def test_a_listing_skips_a_deleted_object(self, store):
+        kept, gone = original(), original()
+        await store.put_bytes(kept, b"x")
+        await store.put_bytes(gone, b"x")
+        await store.delete(gone)
+
+        assert [item.key async for item in store.list_objects("originals")] == [kept]
+
+    async def test_an_empty_prefix_lists_nothing(self, store):
+        assert [item async for item in store.list_objects("uploads")] == []
+
+    @pytest.mark.parametrize("prefix", ["", "originals/", "other", "originals/docs"])
+    async def test_a_listing_is_of_one_key_prefix(self, store, prefix):
+        with pytest.raises(ValueError):
+            async for _ in store.list_objects(prefix):
+                pass
+
+    # --- sources -----------------------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        "make_key",
+        [
+            lambda: original(),
+            lambda: keys.original_key("..", "a/b", keys.new_upload_id(), ".pdf"),
+            lambda: keys.upload_key(keys.new_upload_id(), ".docx"),
+            lambda: keys.upload_key(keys.new_upload_id()),
+            lambda: keys.tmp_key(".txt"),
+            lambda: keys.legacy_key("1713700000000_a1b2_rapport été.pdf"),
+            lambda: keys.legacy_key("x/y.pdf"),
+            lambda: keys.markdown_sidecar_key(original()),
+            lambda: keys.markdown_sidecar_key(keys.legacy_key("1713700000000_a1b2_report.pdf")),
+        ],
+        ids=[
+            "original",
+            "hostile-ids",
+            "upload",
+            "upload-no-suffix",
+            "tmp",
+            "legacy",
+            "legacy-nested",
+            "sidecar",
+            "legacy-sidecar",
+        ],
+    )
+    async def test_a_source_names_its_key(self, store, make_key):
+        key = make_key()
+        source = store.source_for(key)
+        assert isinstance(source, str) and source
+        assert store.key_for_source(source) == key
+        # The source a row records reads the object back.
+        await store.put_bytes(key, b"by source")
+        assert await read_all(store, store.key_for_source(source)) == b"by source"
+
+    async def test_sources_of_different_keys_differ(self, store):
+        upload_id = keys.new_upload_id()
+        made = [
+            keys.original_key("docs", "a", upload_id, ".pdf"),
+            keys.original_key("docs", "b", upload_id, ".pdf"),
+            keys.original_key("other", "a", upload_id, ".pdf"),
+            keys.upload_key(upload_id, ".pdf"),
+            keys.legacy_key(f"{upload_id}.pdf"),
+        ]
+        assert len({store.source_for(key) for key in made}) == len(made)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "",
+            "report.pdf",
+            "/etc/passwd",
+            "../etc/passwd",
+            "s3://bucket/originals/x",
+            "unknown/x",
+            "legacy/../x",
+            "originals/a/b",
+            "legacy/\ud800x.pdf",
+            None,
+            42,
+        ],
+    )
+    def test_a_source_that_names_no_key_is_none(self, store, source):
+        assert store.key_for_source(source) is None
+
+    @pytest.mark.parametrize("key", invalid_keys())
+    def test_source_for_refuses_an_invalid_key(self, store, key):
+        with pytest.raises(InvalidObjectKeyError):
+            store.source_for(key)
+
     # --- invalid keys -------------------------------------------------------------------
 
     @pytest.mark.parametrize("key", invalid_keys())
@@ -525,4 +654,4 @@ class ObjectStoreConformance:
         await asyncio.gather(*(store.put_stream(key, chunks(v, 4096)) for v in versions))
         final = await read_all(store, key)
         assert final in versions
-        assert (await store.stat(key)).sha256 == sha256(final)
+        assert (await store.stat(key)).sha256 == self.stored_sha256(final)

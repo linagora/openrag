@@ -25,8 +25,9 @@ from core.models.embedder_swap import EmbedderSwapStatus
 from core.ports.partition_repo import PartitionRepository
 from core.utils.exceptions import NotFoundError, ServiceUnavailableError, ValidationError
 from core.utils.logging import get_logger
-from services.persistence.document_repo import fetch_partition_sources
+from services.persistence.document_repo import fetch_partition_originals
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_queue_jobs_on
 
 if TYPE_CHECKING:
     import asyncpg
@@ -150,8 +151,8 @@ class _PartitionOperationGuard:
     async def pin_default_embedder(self, name: str) -> str | None:
         return await self._repo._pin_default_embedder_on_conn(self._conn, name)
 
-    async def list_partition_sources(self, name: str) -> list[str]:
-        return await fetch_partition_sources(self._conn, name)
+    async def list_partition_originals(self, name: str) -> list[dict[str, str | None]]:
+        return await fetch_partition_originals(self._conn, name)
 
 
 @dataclass(eq=False)
@@ -448,10 +449,12 @@ class PgPartitionRepository(PartitionRepository):
                         code="PARTITION_LIMIT_EXCEEDED",
                     )
             try:
+                # Legacy jobs without a partition ID still use the insert
+                # time to distinguish a recreated partition from the old one.
                 row = await conn.fetchrow(
                     """
                     INSERT INTO partitions (partition, created_at)
-                    VALUES ($1, NOW())
+                    VALUES ($1, clock_timestamp())
                     RETURNING *
                     """,
                     name,
@@ -515,6 +518,13 @@ class PgPartitionRepository(PartitionRepository):
                     counters_adjusted=0,
                 ).debug("Catalog partition deletion accounted")
                 return False
+            # In this transaction (#1604): once it commits, no queued job of
+            # the partition is left to be handed a recreated partition's fence.
+            # First thing after the partition's row: the cancel takes every
+            # user this delete updates or waits on, in id order, before any
+            # file or job row (``lock_delete_users_on``), the uploaders of its
+            # files included.
+            await cancel_queue_jobs_on(conn, partition=name)
             deleted_rows = await conn.fetch(
                 "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                 name,

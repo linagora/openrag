@@ -312,3 +312,18 @@ def test_search_returns_rerank_score_beside_metadata():
     assert scored["rerank_score"] == 0.42
     assert "rerank_score" not in scored["metadata"]
     assert "rerank_score" not in expanded
+
+
+def test_search_results_do_not_show_where_the_file_is_stored():
+    from core.models.chunk import Chunk
+
+    class _Stored:
+        async def search(self, **_kwargs):
+            return [Chunk(id="1", text="t", metadata={"_id": "1", "object_key": "legacy/a.pdf", "source": "/d/a.pdf"})]
+
+    resp = _rerank_client(_Stored()).get("/search/partition/mine", params={"text": "q"})
+
+    assert resp.status_code == 200
+    (doc,) = resp.json()["documents"]
+    assert "object_key" not in doc["metadata"]
+    assert doc["metadata"]["source"] == "/d/a.pdf"

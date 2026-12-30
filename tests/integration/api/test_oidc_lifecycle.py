@@ -352,6 +352,11 @@ class _StubUserRepo:
             rec[k] = v
         return self._to_user(rec)
 
+    async def count_indexed_files(self, user_id: int) -> int | None:
+        # The stub holds no file-slot reservations, so every counted file is indexed.
+        rec = self._vdb._users_by_id.get(user_id)
+        return None if rec is None else rec.get("file_count", 0)
+
 
 class _StubOIDCSessionRepo:
     def __init__(self, vdb: _StubVectorDB):
@@ -568,10 +573,10 @@ def test_full_oidc_lifecycle(monkeypatch):
 
     # ── Step 5: GET /users/info with session cookie → 200 alice profile ───────
     r3 = client.get("/users/info", cookies={"openrag_session": session_cookie})
-    # The users router depends on task_state_manager for file counts; since we
-    # stub it as None the endpoint may 500 on full wiring — we accept 200 or
-    # verify the middleware resolved alice (status != 401/302).
-    assert r3.status_code not in (401, 302), f"Middleware should resolve alice, got {r3.status_code}: {r3.text}"
+    # Every dependency of the route is stubbed, so anything but 200 is a bug:
+    # accepting a 500 here let a stub missing a repository method go unnoticed.
+    assert r3.status_code == 200, f"Expected alice's profile, got {r3.status_code}: {r3.text}"
+    assert r3.json()["external_user_id"] == ALICE_SUB
 
     # ── Step 6: POST /auth/backchannel-logout → 200, session revoked ──────────
     logout_tok = _logout_token(sid=ALICE_SID, sub=ALICE_SUB)

@@ -1,8 +1,26 @@
+# RERANKER_REVISION pins the Hub revision of RERANKER_MODEL. Left empty, it
+# defaults to the last gte-multilingual-reranker-base commit before 2026-11-21,
+# which switched its config to Transformers 5's native `gte` type: Infinity
+# 0.0.77 ships an older Transformers and fails with "model type `gte` ... not
+# recognize". That commit only exists in that repo, so any other model loads
+# its default branch, as before.
 x-reranker: &reranker_template
   networks:
     default:
       aliases:
         - reranker
+  environment:
+    RERANKER_MODEL: ${RERANKER_MODEL:-Alibaba-NLP/gte-multilingual-reranker-base}
+    RERANKER_REVISION: ${RERANKER_REVISION:-}
+  entrypoint:
+    - /bin/sh
+    - -c
+    - |
+      if [ -z "$$RERANKER_REVISION" ] && [ "$$RERANKER_MODEL" = Alibaba-NLP/gte-multilingual-reranker-base ]; then
+        RERANKER_REVISION=8215cf04918ba6f7b6a62bb44238ce2953d8831c
+      fi
+      exec infinity_emb "$$@" $${RERANKER_REVISION:+--revision "$$RERANKER_REVISION"}
+    - infinity_emb
   volumes:
     - ${VLLM_CACHE:-/root/.cache/huggingface}:/app/.cache/huggingface # Model weights for RAG
   # ports:

@@ -1,16 +1,15 @@
 """Factory for the :class:`ObjectStore` that holds uploaded files.
 
-The filesystem store under ``paths.data_dir``, where uploads already live.
-Construction does no I/O: the directory is created on the first write. Taking
-the settings (not a path) keeps one place that picks the store, for the API
-and for the indexing workers alike.
+The choice lives in ``services.storage.upload_store``, which the indexing
+workers call too (they can't import ``di``), so the API and the workers
+always build the same store from the same settings.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from services.storage.fs_object_store import FsObjectStore
+from services.storage.upload_store import upload_store_for
 
 if TYPE_CHECKING:
     from core.config.root import Settings
@@ -19,7 +18,7 @@ if TYPE_CHECKING:
 
 def create_upload_store(settings: Settings) -> ObjectStore:
     """Build the store of uploaded files from the root settings."""
-    return FsObjectStore(settings.paths.data_dir)
+    return upload_store_for(settings)
 
 
 __all__ = ["create_upload_store"]

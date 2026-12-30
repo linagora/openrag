@@ -307,6 +307,38 @@ class TestOpenAIReranker:
         assert "field required" not in str(exc.value)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_reranker",
+    [
+        lambda: InfinityReranker(endpoint="http://reranker:7997", model_name="gte-reranker"),
+        lambda: TEIReranker(endpoint="http://reranker:8080", model_name="bge-reranker"),
+        lambda: OpenAIReranker(endpoint="http://reranker:8000/v1", model_name="gte-reranker", api_key="k"),
+    ],
+    ids=["infinity", "tei", "openai"],
+)
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        httpx.ReadError("connection reset by peer"),
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
+    ],
+    ids=["read-error", "remote-protocol-error"],
+)
+async def test_a_connection_dropped_mid_response_is_a_connection_error(make_reranker, dropped):
+    """A reranker restarting mid-request is an outage, as a refused connection is, not a raw httpx error."""
+    reranker = make_reranker()
+
+    async def fail(*a, **kw):
+        raise dropped
+
+    reranker._client = AsyncMock()
+    reranker._client.post = fail
+    with pytest.raises(InferenceConnectionError) as raised:
+        await reranker.rerank("query", DOCS)
+    assert raised.value.__cause__ is dropped
+
+
 class TestRegistryIntegration:
     def test_infinity_registered(self):
         from core.rerankers import reranker_registry
